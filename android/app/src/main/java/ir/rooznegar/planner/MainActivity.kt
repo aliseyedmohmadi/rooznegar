@@ -33,12 +33,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import ir.rooznegar.planner.core.Jalali
 import ir.rooznegar.planner.core.Loc
+import ir.rooznegar.planner.data.CloudSync
 import ir.rooznegar.planner.data.Exporter
 import ir.rooznegar.planner.data.SecurityHelper
 import ir.rooznegar.planner.data.Storage
@@ -74,6 +76,7 @@ import ir.rooznegar.planner.ui.theme.RooznegarTheme
 import ir.rooznegar.planner.ui.theme.paletteById
 import ir.rooznegar.planner.widget.RooznegarWidgetProvider
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var widgetNewTaskSignal = mutableStateOf(false)
@@ -113,6 +116,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val ctx = LocalContext.current
+            val scope = rememberCoroutineScope()
             var data by remember { mutableStateOf(loaded) }
             val lang = data.getSetting("language", "fa")
             val themeId = data.getSetting("theme", "paper")
@@ -498,6 +502,21 @@ class MainActivity : ComponentActivity() {
                                         data = next
                                         autoBackupCount = Storage.listAutoBackups(ctx).size
                                         if (f != null) toast(Loc.t(lang, "پشتیبان خودکار ذخیره شد", "Auto-backup saved"))
+                                    },
+                                    onCloudSyncAction = { mode, url, token ->
+                                        scope.launch {
+                                            val res = when (mode) {
+                                                "push" -> CloudSync.push(data, url, token)
+                                                "pull" -> CloudSync.pull(data, url, token)
+                                                else -> CloudSync.smartSync(data, url, token)
+                                            }
+                                            if (res.ok && res.data != null) {
+                                                updateData(res.data)
+                                                toast(res.message)
+                                            } else {
+                                                toast(Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message)
+                                            }
+                                        }
                                     },
                                     onOpenExportDialog = { showExportForDate = selectedDate },
                                     onImportJson = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }

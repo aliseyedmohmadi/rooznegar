@@ -538,6 +538,7 @@ fun SettingsScreen(
     onPinWidgetClick: () -> Unit,
     onRefreshWidgetClick: () -> Unit,
     onRunAutoBackupNow: () -> Unit,
+    onCloudSyncAction: (mode: String, url: String, token: String) -> Unit,
     onOpenExportDialog: () -> Unit,
     onImportJson: () -> Unit
 ) {
@@ -558,6 +559,8 @@ fun SettingsScreen(
     val remEnabled = data.getSetting("reminders_enabled", "1") == "1"
     val remLead = data.getIntSetting("reminder_lead_minutes", 10, 0, 120)
     val wgThemeMode = data.getSetting("widget_theme_mode", "match")
+    var cloudUrl by remember(data.settings["cloud_sync_url"]) { mutableStateOf(data.getSetting("cloud_sync_url", "")) }
+    var cloudTok by remember(data.settings["cloud_sync_token"]) { mutableStateOf(data.getSetting("cloud_sync_token", "")) }
     val wgFilter = data.getSetting("widget_filter", "today_overdue")
     val lockOn = SecurityHelper.isAppLockEnabled(data)
 
@@ -800,6 +803,54 @@ fun SettingsScreen(
                             newCatName = ""
                         }
                     }) { Icon(Icons.Rounded.Add, null, tint = palette.accent) }
+                }
+            }
+        }
+
+        // Cloud Sync & Gemini MCP Connector
+        item {
+            SettingsCard(Loc.t(lang, "همگام‌سازی ابری (ویندوز ↔ اندروید ↔ Gemini)", "Cloud Sync (Windows ↔ Android ↔ Gemini)")) {
+                Text(
+                    Loc.t(
+                        lang,
+                        "آدرس سرور Cloudflare Worker و رمز SYNC_TOKEN را وارد کن تا با دسکتاپ و جمنای همگام شوی",
+                        "Enter your Cloudflare Worker URL and SYNC_TOKEN to sync with Windows & Gemini MCP"
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textMuted
+                )
+                OutlinedTextField(
+                    value = cloudUrl,
+                    onValueChange = { cloudUrl = it },
+                    label = { Text(Loc.t(lang, "آدرس سرور", "Server URL")) },
+                    placeholder = { Text("https://rooznegar-mcp.yourname.workers.dev") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                )
+                OutlinedTextField(
+                    value = cloudTok,
+                    onValueChange = { cloudTok = it },
+                    label = { Text(Loc.t(lang, "رمز دسترسی (SYNC_TOKEN)", "Sync Token")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                )
+                Button(
+                    onClick = { onCloudSyncAction("smart", cloudUrl, cloudTok) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentText),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(Loc.t(lang, "همگام‌سازی هوشمند الان", "Smart Sync Now"))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onCloudSyncAction("push", cloudUrl, cloudTok) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
+                        Text(Loc.t(lang, "ارسال (Push)", "Push"), color = palette.text)
+                    }
+                    OutlinedButton(onClick = { onCloudSyncAction("pull", cloudUrl, cloudTok) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
+                        Text(Loc.t(lang, "دریافت (Pull)", "Pull"), color = palette.text)
+                    }
                 }
             }
         }
