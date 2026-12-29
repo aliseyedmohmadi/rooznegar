@@ -187,7 +187,7 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
             // List adapter
             val svcIntent = Intent(context, RooznegarWidgetService::class.java).apply {
                 putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
-                data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+                setData(Uri.parse(toUri(Intent.URI_INTENT_SCHEME)))
             }
             views.setRemoteAdapter(R.id.widget_list, svcIntent)
             views.setEmptyView(R.id.widget_list, R.id.widget_empty)
