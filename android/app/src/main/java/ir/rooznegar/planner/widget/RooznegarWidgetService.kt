@@ -1,0 +1,143 @@
+package ir.rooznegar.planner.widget
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Paint
+import android.widget.RemoteViews
+import android.widget.RemoteViewsService
+import ir.rooznegar.planner.R
+import ir.rooznegar.planner.core.Jalali
+import ir.rooznegar.planner.core.Loc
+import ir.rooznegar.planner.data.Storage
+import ir.rooznegar.planner.model.AppData
+import ir.rooznegar.planner.model.TaskItem
+
+class RooznegarWidgetService : RemoteViewsService() {
+    override fun onGetViewFactory(intent: Intent): RemoteViewsFactory =
+        RooznegarWidgetFactory(applicationContext)
+}
+
+class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
+    private var items: List<TaskItem> = emptyList()
+    private var lang: String = "fa"
+    private var isDark: Boolean = false
+    private var dataSnapshot: AppData = AppData()
+
+    override fun onCreate() {
+        loadItems()
+    }
+
+    override fun onDataSetChanged() {
+        loadItems()
+    }
+
+    private fun loadItems() {
+        dataSnapshot = Storage.load(context)
+        lang = dataSnapshot.getSetting("language", "fa")
+        val themeId = dataSnapshot.getSetting("theme", "paper")
+        val wgMode = dataSnapshot.getSetting("widget_theme_mode", "match")
+        isDark = when (wgMode) {
+            "dark" -> true
+            "light" -> false
+            else -> themeId == "dark"
+        }
+        val filter = dataSnapshot.getSetting("widget_filter", "today_overdue")
+        items = filterTasks(dataSnapshot, filter, Jalali.todayIso())
+    }
+
+    override fun onDestroy() {}
+    override fun getCount(): Int = items.size
+
+    override fun getViewAt(position: Int): RemoteViews {
+        val task = items.getOrNull(position) ?: return RemoteViews(context.packageName, R.layout.widget_task_item)
+        val rv = RemoteViews(context.packageName, R.layout.widget_task_item)
+
+        val today = Jalali.todayIso()
+        val isOverdue = !task.isDone && task.date < today
+        val titleColor = when {
+            task.isDone -> if (isDark) Color.parseColor("#7E8DA4") else Color.parseColor("#9C8E7A")
+            isDark -> Color.parseColor("#E6ECF4")
+            else -> Color.parseColor("#2C231A")
+        }
+        val metaColor = when {
+            isOverdue -> if (isDark) Color.parseColor("#F06E6E") else Color.parseColor("#B83B3B")
+            isDark -> Color.parseColor("#94A3B8")
+            else -> Color.parseColor("#847460")
+        }
+        val checkColor = when {
+            task.isDone -> if (isDark) Color.parseColor("#4CC38A") else Color.parseColor("#3F7D58")
+            task.priority == "high" -> if (isDark) Color.parseColor("#F06E6E") else Color.parseColor("#B83B3B")
+            task.priority == "low" -> if (isDark) Color.parseColor("#4CC38A") else Color.parseColor("#3F7D58")
+            else -> if (isDark) Color.parseColor("#6EA8FE") else Color.parseColor("#B45A3C")
+        }
+
+        val prefix = if (task.isStarred) "★ " else ""
+        rv.setTextViewText(R.id.widget_item_title, prefix + task.title)
+        rv.setTextColor(R.id.widget_item_title, titleColor)
+        rv.setInt(
+            R.id.widget_item_title,
+            "setPaintFlags",
+            if (task.isDone) (Paint.STRIKE_THRU_TEXT_FLAG or Paint.ANTI_ALIAS_FLAG) else Paint.ANTI_ALIAS_FLAG
+        )
+
+        rv.setTextViewText(R.id.widget_item_check, if (task.isDone) "✓" else "○")
+        rv.setTextColor(R.id.widget_item_check, checkColor)
+
+        val metaParts = mutableListOf<String>()
+        if (isOverdue) metaParts.add(Loc.t(lang, "عقب‌افتاده", "Overdue"))
+        else if (task.date != today) metaParts.add(Jalali.formatShort(task.date, Loc.isRtl(lang)))
+        if (task.type == "hourly" && !task.startTime.isNullOrBlank()) {
+            val start = task.startTime.orEmpty()
+            val end = task.endTime.orEmpty()
+            val range = if (end.isNotBlank()) "$start–$end" else start
+            metaParts.add(Loc.digits(lang, range))
+        }
+        task.categoryId?.let { cid ->
+            dataSnapshot.categories.firstOrNull { it.id == cid }?.let { metaParts.add("#${it.name}") }
+        }
+        rv.setTextViewText(R.id.widget_item_meta, metaParts.joinToString(" • "))
+        rv.setTextColor(R.id.widget_item_meta, metaColor)
+
+        val toggleFill = Intent().apply {
+            action = RooznegarWidgetProvider.ACTION_TOGGLE_TASK
+            putExtra(RooznegarWidgetProvider.EXTRA_TASK_ID, task.id)
+        }
+        rv.setOnClickFillInIntent(R.id.widget_item_check, toggleFill)
+
+        val openFill = Intent().apply {
+            action = RooznegarWidgetProvider.ACTION_OPEN_TASK
+            putExtra(RooznegarWidgetProvider.EXTRA_TASK_ID, task.id)
+        }
+        rv.setOnClickFillInIntent(R.id.widget_item_text_wrap, openFill)
+
+        return rv
+    }
+
+    override fun getLoadingView(): RemoteViews? = null
+    override fun getViewTypeCount(): Int = 1
+    override fun getItemId(position: Int): Long = position.toLong()
+    override fun hasStableIds(): Boolean = false
+
+    companion object {
+        fun filterTasks(data: AppData, filter: String, today: String): List<TaskItem> {
+            val list = when (filter) {
+                "today" -> data.tasks.filter { it.date == today }
+                "scheduled" -> data.tasks.filter { !it.isDone && it.type == "hourly" && it.date >= today }
+                "important" -> data.tasks.filter { !it.isDone && (it.isStarred || it.priority == "high") }
+                "all" -> data.tasks.filter { !it.isDone }
+                else -> data.tasks.filter {
+                    it.date == today || (!it.isDone && it.date < today)
+                }
+            }
+            return list.sortedWith(
+                compareBy<TaskItem> { it.isDone }
+                    .thenBy { if (it.date < today) 0 else 1 }
+                    .thenByDescending { it.isStarred }
+                    .thenBy { if (it.type == "hourly") 0 else 1 }
+                    .thenBy { it.startTime ?: "99:99" }
+                    .thenBy { when (it.priority) { "high" -> 0; "medium" -> 1; else -> 2 } }
+            ).take(40)
+        }
+    }
+}

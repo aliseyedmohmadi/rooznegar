@@ -1,15 +1,18 @@
 package ir.rooznegar.planner.data
 
 import android.content.Context
+import ir.rooznegar.planner.core.Jalali
 import ir.rooznegar.planner.model.AppData
 import ir.rooznegar.planner.model.CategoryItem
 import ir.rooznegar.planner.model.DailyReportItem
+import ir.rooznegar.planner.model.DayTemplate
 import ir.rooznegar.planner.model.GoalItem
 import ir.rooznegar.planner.model.HabitItem
 import ir.rooznegar.planner.model.InboxItem
 import ir.rooznegar.planner.model.RecurrenceRule
 import ir.rooznegar.planner.model.SubtaskItem
 import ir.rooznegar.planner.model.TaskItem
+import ir.rooznegar.planner.model.TemplateTaskItem
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -21,6 +24,8 @@ import java.util.TimeZone
 object Storage {
     private const val FILE_NAME = "planner.json"
     private const val BACKUP_NAME = "planner.json.bak"
+    private const val AUTO_BACKUP_DIR = "auto-backups"
+    private const val MAX_AUTO_BACKUPS = 14
 
     fun nowIso(): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
@@ -45,7 +50,14 @@ object Storage {
                 "daily_capacity_minutes" to "480",
                 "pomodoro_focus_minutes" to "25",
                 "pomodoro_short_break_minutes" to "5",
-                "pomodoro_long_break_minutes" to "15"
+                "pomodoro_long_break_minutes" to "15",
+                "reminders_enabled" to "1",
+                "reminder_lead_minutes" to "10",
+                "app_lock_enabled" to "0",
+                "auto_backup_enabled" to "1",
+                "widget_theme_mode" to "match",
+                "widget_filter" to "today_overdue",
+                "widget_opacity" to "0.92"
             )
         )
     }
@@ -57,14 +69,12 @@ object Storage {
             try {
                 return deserialize(mainFile.readText(Charsets.UTF_8))
             } catch (_: Exception) {
-                // fallback to backup below
             }
         }
         if (bakFile.exists()) {
             try {
                 return deserialize(bakFile.readText(Charsets.UTF_8))
             } catch (_: Exception) {
-                // fallback to default
             }
         }
         val fresh = defaultData()
@@ -88,6 +98,36 @@ object Storage {
             mainFile.writeText(json, Charsets.UTF_8)
             tmpFile.delete()
         }
+    }
+
+    fun listAutoBackups(context: Context): List<File> {
+        val dir = File(context.filesDir, AUTO_BACKUP_DIR)
+        if (!dir.exists()) return emptyList()
+        return (dir.listFiles { f -> f.name.startsWith("rooznegar-auto-") && f.name.endsWith(".json") } ?: emptyArray())
+            .sortedByDescending { it.name }
+    }
+
+    fun runAutoBackup(context: Context, data: AppData, forceNow: Boolean): Pair<AppData, File?> {
+        if (!forceNow && data.getSetting("auto_backup_enabled", "1") != "1") return data to null
+        val today = Jalali.todayIso()
+        if (!forceNow && data.getSetting("last_auto_backup_date", "") == today) return data to null
+        val dir = File(context.filesDir, AUTO_BACKUP_DIR)
+        if (!dir.exists()) dir.mkdirs()
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+        val out = File(dir, "rooznegar-auto-$stamp.json")
+        out.writeText(serialize(data), Charsets.UTF_8)
+        val all = listAutoBackups(context)
+        for (i in MAX_AUTO_BACKUPS until all.size) {
+            try { all[i].delete() } catch (_: Exception) {}
+        }
+        val next = data.withSettings(
+            mapOf(
+                "last_auto_backup_date" to today,
+                "last_auto_backup_at" to nowIso()
+            )
+        )
+        save(context, next)
+        return next to out
     }
 
     fun serialize(data: AppData): String {
@@ -203,6 +243,30 @@ object Storage {
             }
         })
 
+        root.put("dayTemplates", JSONArray().apply {
+            data.dayTemplates.forEach { tpl ->
+                put(JSONObject().apply {
+                    put("id", tpl.id)
+                    put("name", tpl.name)
+                    put("createdAt", tpl.createdAt)
+                    put("items", JSONArray().apply {
+                        tpl.items.forEach { it ->
+                            put(JSONObject().apply {
+                                put("id", it.id)
+                                put("title", it.title)
+                                put("type", it.type)
+                                put("startTime", it.startTime ?: JSONObject.NULL)
+                                put("endTime", it.endTime ?: JSONObject.NULL)
+                                put("categoryId", it.categoryId ?: JSONObject.NULL)
+                                put("priority", it.priority)
+                                put("estimatedMinutes", it.estimatedMinutes ?: JSONObject.NULL)
+                            })
+                        }
+                    })
+                })
+            }
+        })
+
         root.put("dailyReports", JSONObject().apply {
             data.dailyReports.forEach { (date, rep) ->
                 put(date, JSONObject().apply {
@@ -235,13 +299,7 @@ object Storage {
         val out = mutableListOf<SubtaskItem>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            out.add(
-                SubtaskItem(
-                    id = o.optString("id"),
-                    title = o.optString("title"),
-                    isDone = o.optBoolean("isDone", false)
-                )
-            )
+            out.add(SubtaskItem(o.optString("id"), o.optString("title"), o.optBoolean("isDone", false)))
         }
         return out
     }
@@ -282,7 +340,7 @@ object Storage {
                         resultNote = o.optString("resultNote"),
                         priority = o.optString("priority", "medium"),
                         isStarred = o.optBoolean("isStarred", false),
-                        estimatedMinutes = if (o.has("estimatedMinutes") && !o.isNull("estimatedMinutes")) o.optInt("estimatedMinutes") else null,
+                        estimatedMinutes = o.optIntOrNull("estimatedMinutes"),
                         actualSeconds = o.optInt("actualSeconds", 0),
                         goalId = o.optStringOrNull("goalId"),
                         recurrenceId = o.optStringOrNull("recurrenceId"),
@@ -314,6 +372,39 @@ object Storage {
             }
         }
 
+        val recurrenceRules = mutableListOf<RecurrenceRule>()
+        root.optJSONArray("recurrenceRules")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val dows = mutableListOf<Int>()
+                o.optJSONArray("daysOfWeek")?.let { da ->
+                    for (j in 0 until da.length()) dows.add(da.optInt(j))
+                }
+                val excl = mutableListOf<String>()
+                o.optJSONArray("excludedDates")?.let { ea ->
+                    for (j in 0 until ea.length()) excl.add(ea.optString(j))
+                }
+                recurrenceRules.add(
+                    RecurrenceRule(
+                        id = o.optString("id"),
+                        title = o.optString("title"),
+                        type = o.optString("type", "free"),
+                        startTime = o.optStringOrNull("startTime"),
+                        endTime = o.optStringOrNull("endTime"),
+                        categoryId = o.optStringOrNull("categoryId"),
+                        priority = o.optString("priority", "medium"),
+                        estimatedMinutes = o.optIntOrNull("estimatedMinutes"),
+                        goalId = o.optStringOrNull("goalId"),
+                        daysOfWeek = dows,
+                        startDate = o.optString("startDate"),
+                        isActive = o.optBoolean("isActive", true),
+                        excludedDates = excl,
+                        createdAt = o.optString("createdAt")
+                    )
+                )
+            }
+        }
+
         val habits = mutableListOf<HabitItem>()
         root.optJSONArray("habits")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -336,9 +427,7 @@ object Storage {
                 val arr = obj.optJSONArray(date)
                 val ids = mutableListOf<String>()
                 if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        ids.add(arr.optString(i))
-                    }
+                    for (i in 0 until arr.length()) ids.add(arr.optString(i))
                 }
                 if (ids.isNotEmpty()) habitLogs[date] = ids
             }
@@ -363,6 +452,39 @@ object Storage {
             }
         }
 
+        val dayTemplates = mutableListOf<DayTemplate>()
+        root.optJSONArray("dayTemplates")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val items = mutableListOf<TemplateTaskItem>()
+                o.optJSONArray("items")?.let { ia ->
+                    for (j in 0 until ia.length()) {
+                        val io = ia.optJSONObject(j) ?: continue
+                        items.add(
+                            TemplateTaskItem(
+                                id = io.optString("id"),
+                                title = io.optString("title"),
+                                type = io.optString("type", "free"),
+                                startTime = io.optStringOrNull("startTime"),
+                                endTime = io.optStringOrNull("endTime"),
+                                categoryId = io.optStringOrNull("categoryId"),
+                                priority = io.optString("priority", "medium"),
+                                estimatedMinutes = io.optIntOrNull("estimatedMinutes")
+                            )
+                        )
+                    }
+                }
+                dayTemplates.add(
+                    DayTemplate(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        items = items,
+                        createdAt = o.optString("createdAt")
+                    )
+                )
+            }
+        }
+
         val dailyReports = mutableMapOf<String, DailyReportItem>()
         root.optJSONObject("dailyReports")?.let { obj ->
             obj.keys().forEach { date ->
@@ -379,9 +501,7 @@ object Storage {
 
         val settings = mutableMapOf<String, String>()
         root.optJSONObject("settings")?.let { obj ->
-            obj.keys().forEach { key ->
-                settings[key] = obj.optString(key)
-            }
+            obj.keys().forEach { key -> settings[key] = obj.optString(key) }
         }
 
         return AppData(
@@ -391,9 +511,11 @@ object Storage {
             categories = categories,
             tasks = tasks,
             inboxItems = inboxItems,
+            recurrenceRules = recurrenceRules,
             habits = habits,
             habitLogs = habitLogs,
             goals = goals,
+            dayTemplates = dayTemplates,
             dailyReports = dailyReports,
             settings = settings
         )
@@ -401,4 +523,7 @@ object Storage {
 
     private fun JSONObject.optStringOrNull(key: String): String? =
         if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
+
+    private fun JSONObject.optIntOrNull(key: String): Int? =
+        if (!has(key) || isNull(key)) null else optInt(key)
 }
