@@ -1,0 +1,27 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Notebook page -->
+    <path
+        android:fillColor="#FAFDFC"
+        android:pathData="M32,26 C32,22.7 34.7,20 38,20 L70,20 C73.3,20 76,22.7 76,26 L76,82 C76,85.3 73.3,88 70,88 L38,88 C34.7,88 32,85.3 32,82 Z" />
+    <!-- Target outer ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,36 A14,14 0 1,1 53.99,36 Z"
+        android:strokeWidth="4.5"
+        android:strokeColor="#7C3AED" />
+    <!-- Target inner dot -->
+    <path
+        android:fillColor="#059669"
+        android:pathData="M54,44 A6,6 0 1,1 53.99,44 Z" />
+    <!-- Lines -->
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M42,70 L66,70 L66,73.5 L42,73.5 Z" />
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M42,77.5 L58,77.5 L58,80.5 L42,80.5 Z" />
+</vector>
