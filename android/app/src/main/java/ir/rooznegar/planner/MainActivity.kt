@@ -261,6 +261,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            fun configuredDurationForMode(mode: String, src: AppData = latestData): Int = when (mode) {
+                "short_break" -> src.getIntSetting("pomodoro_short_break_minutes", 5, 1, 30) * 60
+                "long_break" -> src.getIntSetting("pomodoro_long_break_minutes", 15, 5, 60) * 60
+                else -> src.getIntSetting("pomodoro_focus_minutes", 25, 5, 120) * 60
+            }
+
             fun stopTimerIfTaskGone(nextData: AppData) {
                 val fid = focusedTaskId ?: return
                 val t = nextData.tasks.firstOrNull { it.id == fid }
@@ -272,12 +278,6 @@ class MainActivity : ComponentActivity() {
                     focusRemaining = configuredDurationForMode(focusMode, nextData)
                     vm.focusAnchorRemaining = focusRemaining
                 }
-            }
-
-            fun configuredDurationForMode(mode: String, src: AppData = latestData): Int = when (mode) {
-                "short_break" -> src.getIntSetting("pomodoro_short_break_minutes", 5, 1, 30) * 60
-                "long_break" -> src.getIntSetting("pomodoro_long_break_minutes", 15, 5, 60) * 60
-                else -> src.getIntSetting("pomodoro_focus_minutes", 25, 5, 120) * 60
             }
 
             fun anchorFocusClock() {
