@@ -36,6 +36,8 @@ data class TaskItem(
     val actualSeconds: Int = 0,
     val goalId: String? = null,
     val recurrenceId: String? = null,
+    val carriedToDate: String? = null,
+    val carriedToTaskId: String? = null,
     val subtasks: List<SubtaskItem> = emptyList(),
     val sortOrder: Int = 0,
     val createdAt: String = "",

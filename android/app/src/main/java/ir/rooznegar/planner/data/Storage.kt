@@ -61,7 +61,11 @@ object Storage {
                 "auto_backup_enabled" to "1",
                 "widget_theme_mode" to "match",
                 "widget_filter" to "today_overdue",
-                "widget_opacity" to "0.92"
+                "widget_opacity" to "0.92",
+                "widget_show_completed" to "1",
+                "widget_show_meta" to "1",
+                "widget_show_filter_bar" to "1",
+                "widget_auto_refresh_minutes" to "30"
             )
         )
     }
@@ -266,6 +270,8 @@ object Storage {
                     put("actualSeconds", t.actualSeconds)
                     put("goalId", t.goalId ?: JSONObject.NULL)
                     put("recurrenceId", t.recurrenceId ?: JSONObject.NULL)
+                    put("carriedToDate", t.carriedToDate ?: JSONObject.NULL)
+                    put("carriedToTaskId", t.carriedToTaskId ?: JSONObject.NULL)
                     put("subtasks", serializeSubtasks(t.subtasks))
                     put("sortOrder", t.sortOrder)
                     put("createdAt", t.createdAt)
@@ -487,6 +493,8 @@ object Storage {
                         actualSeconds = o.optIntAny("actualSeconds", "actual_seconds", 0).coerceAtLeast(0),
                         goalId = o.optStringOrNullAny("goalId", "goal_id"),
                         recurrenceId = o.optStringOrNullAny("recurrenceId", "recurrence_id"),
+                        carriedToDate = o.optStringOrNullAny("carriedToDate", "carried_to_date"),
+                        carriedToTaskId = o.optStringOrNullAny("carriedToTaskId", "carried_to_task_id"),
                         subtasks = parseSubtasks(o.optJSONArray("subtasks")),
                         sortOrder = o.optIntAny("sortOrder", "sort_order", i),
                         createdAt = o.optStringAny("createdAt", "created_at", resolvedUpdatedAt),

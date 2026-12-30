@@ -1,5 +1,6 @@
 package ir.rooznegar.planner.widget
 
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -24,19 +25,34 @@ import java.security.SecureRandom
 
 class RooznegarWidgetProvider : AppWidgetProvider() {
 
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        scheduleAutoRefresh(context)
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        cancelAutoRefresh(context)
+    }
+
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         for (widgetId in appWidgetIds) {
             updateWidget(context, appWidgetManager, widgetId)
         }
+        scheduleAutoRefresh(context)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         val action = intent.action ?: return
-        if (action != ACTION_REFRESH && action != ACTION_TOGGLE_TASK && action != ACTION_OPEN_TASK) return
+        if (action != ACTION_REFRESH &&
+            action != ACTION_AUTO_REFRESH &&
+            action != ACTION_TOGGLE_TASK &&
+            action != ACTION_OPEN_TASK
+        ) return
         if (!hasValidInternalToken(context, intent)) return
         when (action) {
-            ACTION_REFRESH -> refreshAll(context)
+            ACTION_REFRESH, ACTION_AUTO_REFRESH -> refreshAll(context)
             ACTION_TOGGLE_TASK -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
                 val appCtx = context.applicationContext
@@ -116,14 +132,17 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val ACTION_REFRESH = "ir.rooznegar.planner.WIDGET_REFRESH"
+        const val ACTION_AUTO_REFRESH = "ir.rooznegar.planner.WIDGET_AUTO_REFRESH"
         const val ACTION_TOGGLE_TASK = "ir.rooznegar.planner.WIDGET_TOGGLE_TASK"
         const val ACTION_OPEN_TASK = "ir.rooznegar.planner.WIDGET_OPEN_TASK"
         const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_NEW_TASK = "extra_new_task"
         const val EXTRA_OPEN_TASK_ID = "extra_open_task_id"
+        const val EXTRA_OPEN_SETTINGS = "extra_open_settings"
         private const val EXTRA_INTERNAL_TOKEN = "extra_internal_token"
         private const val SEC_PREFS = "rz_widget_sec"
         private const val SEC_TOKEN_KEY = "internal_token"
+        private const val AUTO_REFRESH_REQ_CODE = 7709
 
         private fun getOrCreateInternalToken(context: Context): String {
             val prefs = context.getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE)
@@ -142,6 +161,47 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
             return MessageDigest.isEqual(
                 provided.toByteArray(Charsets.UTF_8),
                 expected.toByteArray(Charsets.UTF_8)
+            )
+        }
+
+        fun scheduleAutoRefresh(context: Context) {
+            val mgr = AppWidgetManager.getInstance(context)
+            val ids = mgr.getAppWidgetIds(ComponentName(context, RooznegarWidgetProvider::class.java))
+            if (ids.isEmpty()) {
+                cancelAutoRefresh(context)
+                return
+            }
+            val data = Storage.load(context)
+            val mins = data.getIntSetting("widget_auto_refresh_minutes", 30, 0, 240)
+            val alarm = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = buildAutoRefreshPendingIntent(context)
+            alarm.cancel(pi)
+            if (mins <= 0) return
+            val intervalMs = mins * 60_000L
+            alarm.setInexactRepeating(
+                AlarmManager.RTC,
+                System.currentTimeMillis() + intervalMs,
+                intervalMs,
+                pi
+            )
+        }
+
+        fun cancelAutoRefresh(context: Context) {
+            val alarm = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            alarm.cancel(buildAutoRefreshPendingIntent(context))
+        }
+
+        private fun buildAutoRefreshPendingIntent(context: Context): PendingIntent {
+            val token = getOrCreateInternalToken(context)
+            val intent = Intent(context, RooznegarWidgetProvider::class.java).apply {
+                action = ACTION_AUTO_REFRESH
+                putExtra(EXTRA_INTERNAL_TOKEN, token)
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                AUTO_REFRESH_REQ_CODE,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
         }
 
@@ -167,15 +227,24 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
                 else -> themeId == "dark"
             }
             val filter = data.getSetting("widget_filter", "today_overdue")
+            val opacity = (data.getSetting("widget_opacity", "0.92").toFloatOrNull() ?: 0.92f)
+                .coerceIn(0.35f, 1.0f)
+            val alpha = (opacity * 255f).toInt().coerceIn(89, 255)
+            val showCompleted = data.getSetting("widget_show_completed", "1") == "1"
+            val showFilterBar = data.getSetting("widget_show_filter_bar", "1") == "1"
             val today = Jalali.todayIso()
 
-            val todayTasks = data.tasks.filter { it.date == today }
+            val todayTasks = data.tasks.filter { it.date == today && it.carriedToDate.isNullOrBlank() }
             val doneToday = todayTasks.count { it.isDone }
 
-            val filteredCount = RooznegarWidgetFactory.filterTasks(data, filter, today).size
+            val filteredCount = RooznegarWidgetFactory.filterTasks(data, filter, today, showCompleted).size
 
             val views = RemoteViews(context.packageName, R.layout.widget_rooznegar)
-            views.setInt(R.id.widget_root, "setBackgroundResource", if (isDark) R.drawable.widget_bg_dark else R.drawable.widget_bg_light)
+            views.setImageViewResource(
+                R.id.widget_bg_img,
+                if (isDark) R.drawable.widget_bg_dark else R.drawable.widget_bg_light
+            )
+            views.setInt(R.id.widget_bg_img, "setImageAlpha", alpha)
 
             val titleColor = if (isDark) Color.parseColor("#E6ECF4") else Color.parseColor("#2C231A")
             val subColor = if (isDark) Color.parseColor("#7E8DA4") else Color.parseColor("#847460")
@@ -193,6 +262,7 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
             }
             views.setTextViewText(R.id.widget_count, countBadgeText)
             views.setTextColor(R.id.widget_count, accentColor)
+            views.setTextColor(R.id.widget_settings_btn, subColor)
             views.setTextColor(R.id.widget_refresh_btn, subColor)
             views.setTextColor(R.id.widget_add_btn, accentColor)
 
@@ -205,6 +275,7 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
             }
             views.setTextViewText(R.id.widget_filter_badge, filterLabel)
             views.setTextColor(R.id.widget_filter_badge, subColor)
+            views.setViewVisibility(R.id.widget_filter_badge, if (showFilterBar) View.VISIBLE else View.GONE)
 
             views.setTextViewText(
                 R.id.widget_empty,
@@ -233,6 +304,17 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             views.setOnClickPendingIntent(R.id.widget_add_btn, newTaskPi)
+
+            // Settings button opens main app straight to Settings (Widget section)
+            val settingsIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_SETTINGS, true)
+            }
+            val settingsPi = PendingIntent.getActivity(
+                context, widgetId * 10 + 5, settingsIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.widget_settings_btn, settingsPi)
 
             // Refresh button
             val internalToken = getOrCreateInternalToken(context)

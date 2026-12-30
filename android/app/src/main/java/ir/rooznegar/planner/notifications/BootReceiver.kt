@@ -20,6 +20,7 @@ class BootReceiver : BroadcastReceiver() {
                         val data = Storage.load(context)
                         ReminderScheduler.rescheduleAll(context, data)
                         RooznegarWidgetProvider.refreshAll(context)
+                        RooznegarWidgetProvider.scheduleAutoRefresh(context)
                     } catch (_: Exception) {
                     } finally {
                         pending.finish()

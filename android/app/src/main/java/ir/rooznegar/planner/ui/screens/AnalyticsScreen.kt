@@ -332,8 +332,10 @@ fun AnalyticsScreen(
                             Triple(Loc.t(lang, "بدون دسته", "Uncategorized"), palette.textMuted, periodTasks.filter { it.categoryId.isNullOrBlank() })
                         )
                         groups.filter { it.third.isNotEmpty() }.forEach { (name, color, tasks) ->
-                            val d = tasks.count { it.isDone }
-                            val p = d.toFloat() / tasks.size
+                            val activeTasks = tasks.filter { it.carriedToDate.isNullOrBlank() }
+                            val d = activeTasks.count { it.isDone }
+                            val total = activeTasks.size
+                            val p = if (total == 0) 0f else d.toFloat() / total
                             val act = tasks.sumOf { it.actualSeconds }
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -341,7 +343,7 @@ fun AnalyticsScreen(
                                     Spacer(Modifier.width(8.dp))
                                     Text(name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = palette.text)
                                     Text(
-                                        "${Loc.digits(lang, d)}/${Loc.digits(lang, tasks.size)} • ${FormatHelper.formatActualShort(lang, act)}",
+                                        "${Loc.digits(lang, d)}/${Loc.digits(lang, total)} • ${FormatHelper.formatActualShort(lang, act)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.textMuted
                                     )

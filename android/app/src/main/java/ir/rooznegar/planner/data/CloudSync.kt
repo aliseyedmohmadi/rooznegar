@@ -139,7 +139,9 @@ object CloudSync {
                 .append(if (t.isStarred) "1" else "0").append('|')
                 .append(t.estimatedMinutes?.toString() ?: "").append('|')
                 .append(t.actualSeconds).append('|').append(t.goalId ?: "").append('|')
-                .append(t.recurrenceId ?: "").append('\n')
+                .append(t.recurrenceId ?: "").append('|')
+                .append(t.carriedToDate ?: "").append('|')
+                .append(t.carriedToTaskId ?: "").append('\n')
             t.subtasks.sortedBy { it.id }.forEach { s ->
                 sb.append("TS|").append(t.id).append('|').append(s.id).append('|')
                     .append(s.title).append('|').append(if (s.isDone) "1" else "0").append('\n')

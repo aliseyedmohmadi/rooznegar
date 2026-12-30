@@ -134,6 +134,7 @@ class RooznegarViewModel : ViewModel() {
 class MainActivity : ComponentActivity() {
     private var widgetNewTaskSignal = mutableStateOf(false)
     private var widgetOpenTaskSignal = mutableStateOf<String?>(null)
+    private var widgetOpenSettingsSignal = mutableStateOf(false)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -145,6 +146,10 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(RooznegarWidgetProvider.EXTRA_NEW_TASK, false)) {
             widgetNewTaskSignal.value = true
             intent.removeExtra(RooznegarWidgetProvider.EXTRA_NEW_TASK)
+        }
+        if (intent.getBooleanExtra(RooznegarWidgetProvider.EXTRA_OPEN_SETTINGS, false)) {
+            widgetOpenSettingsSignal.value = true
+            intent.removeExtra(RooznegarWidgetProvider.EXTRA_OPEN_SETTINGS)
         }
         val taskId = intent.getStringExtra(RooznegarWidgetProvider.EXTRA_OPEN_TASK_ID)
         if (!taskId.isNullOrBlank()) {
@@ -173,6 +178,7 @@ class MainActivity : ComponentActivity() {
                 Storage.save(applicationContext, loaded, preserveUpdatedAt = true)
             }
             ReminderScheduler.rescheduleAll(applicationContext, loaded)
+            RooznegarWidgetProvider.scheduleAutoRefresh(applicationContext)
 
             vm.dataState.value = loaded
             vm.isLockedState.value = SecurityHelper.isAppLockEnabled(loaded)
@@ -266,6 +272,7 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.IO) {
                     persistMutex.withLock {
                         Storage.save(appCtx, nextData, preserveUpdatedAt = true)
+                        RooznegarWidgetProvider.refreshAll(appCtx)
                     }
                 }
             }
@@ -479,6 +486,8 @@ class MainActivity : ComponentActivity() {
                             next = PeriodHelper.ensureRecurringTasksForDate(next, Jalali.addDaysIso(realToday, 1), nowIso)
                             if (next.tasks.size != cur.tasks.size) updateData(next, preserveUpdatedAt = true)
                             else scope.launch(Dispatchers.IO) { RooznegarWidgetProvider.refreshAll(appCtx) }
+                        } else {
+                            scope.launch(Dispatchers.IO) { RooznegarWidgetProvider.scheduleAutoRefresh(appCtx) }
                         }
                         // Reconcile edits written directly to disk by the Home Screen Widget
                         scope.launch {
@@ -616,6 +625,12 @@ class MainActivity : ComponentActivity() {
                         editingTask = it
                     }
                     widgetOpenTaskSignal.value = null
+                }
+            }
+            LaunchedEffect(widgetOpenSettingsSignal.value) {
+                if (widgetOpenSettingsSignal.value) {
+                    activeTab = "settings"
+                    widgetOpenSettingsSignal.value = false
                 }
             }
 
@@ -842,34 +857,109 @@ class MainActivity : ComponentActivity() {
                                             }))
                                         }
                                     },
-                                    onMoveToTomorrow = { task ->
+                                    onCarryOrMove = { task, targetDate, keepCopy ->
                                         val prevDate = task.date
-                                        val prevRecId = task.recurrenceId
-                                        val nextDate = Jalali.addDaysIso(prevDate, 1)
+                                        if (prevDate == targetDate) return@DailyScreen
                                         val nowIso = Storage.nowIso()
-                                        val nextRules = if (!prevRecId.isNullOrBlank()) {
-                                            data.recurrenceRules.map { r ->
-                                                if (r.id == prevRecId) r.copy(excludedDates = (r.excludedDates + prevDate).distinct()) else r
-                                            }
-                                        } else data.recurrenceRules
-                                        updateData(data.copy(
-                                            tasks = data.tasks.map {
-                                                if (it.id == task.id) it.copy(date = nextDate, recurrenceId = null, updatedAt = nowIso) else it
-                                            },
-                                            recurrenceRules = nextRules
-                                        ))
-                                        showDeltaUndo(Loc.t(lang, "به فردا منتقل شد", "Moved to next day")) { cur ->
-                                            val revertedRules = if (!prevRecId.isNullOrBlank()) {
-                                                cur.recurrenceRules.map { r ->
-                                                    if (r.id == prevRecId) r.copy(excludedDates = r.excludedDates.filterNot { it == prevDate }) else r
+                                        if (!keepCopy) {
+                                            // Move in-place (single item across Categories)
+                                            val prevRecId = task.recurrenceId
+                                            val prevStarred = task.isStarred
+                                            val prevCarriedDate = task.carriedToDate
+                                            val prevCarriedId = task.carriedToTaskId
+                                            val nextRules = if (!prevRecId.isNullOrBlank()) {
+                                                data.recurrenceRules.map { r ->
+                                                    if (r.id == prevRecId) r.copy(excludedDates = (r.excludedDates + prevDate).distinct()) else r
                                                 }
-                                            } else cur.recurrenceRules
-                                            cur.copy(
-                                                tasks = cur.tasks.map {
-                                                    if (it.id == task.id) it.copy(date = prevDate, recurrenceId = prevRecId, updatedAt = Storage.nowIso()) else it
+                                            } else data.recurrenceRules
+                                            val targetStarredCount = data.tasks.count { it.date == targetDate && it.isStarred && it.id != task.id }
+                                            val keepStar = prevStarred && targetStarredCount < 3
+                                            updateData(data.copy(
+                                                tasks = data.tasks.map {
+                                                    if (it.id == task.id) it.copy(
+                                                        date = targetDate,
+                                                        recurrenceId = null,
+                                                        isStarred = keepStar,
+                                                        carriedToDate = null,
+                                                        carriedToTaskId = null,
+                                                        updatedAt = nowIso
+                                                    ) else it
                                                 },
-                                                recurrenceRules = revertedRules
+                                                recurrenceRules = nextRules
+                                            ))
+                                            showDeltaUndo(
+                                                Loc.t(lang, "به ${Jalali.formatShort(targetDate, Loc.isRtl(lang))} منتقل شد", "Moved to ${Jalali.formatShort(targetDate, Loc.isRtl(lang))}")
+                                            ) { cur ->
+                                                val revertedRules = if (!prevRecId.isNullOrBlank()) {
+                                                    cur.recurrenceRules.map { r ->
+                                                        if (r.id == prevRecId) r.copy(excludedDates = r.excludedDates.filterNot { it == prevDate }) else r
+                                                    }
+                                                } else cur.recurrenceRules
+                                                cur.copy(
+                                                    tasks = cur.tasks.map {
+                                                        if (it.id == task.id) it.copy(
+                                                            date = prevDate,
+                                                            recurrenceId = prevRecId,
+                                                            isStarred = prevStarred,
+                                                            carriedToDate = prevCarriedDate,
+                                                            carriedToTaskId = prevCarriedId,
+                                                            updatedAt = Storage.nowIso()
+                                                        ) else it
+                                                    },
+                                                    recurrenceRules = revertedRules
+                                                )
+                                            }
+                                        } else {
+                                            // Copy & link (Option 3: keep history on old day, hide old copy in Categories by default)
+                                            val newTaskId = ir.rooznegar.planner.model.newId("task")
+                                            val nextOrder = (data.tasks.filter { it.date == targetDate && it.type == task.type }.maxOfOrNull { it.sortOrder } ?: -1) + 1
+                                            val copiedSubs = task.subtasks.map { s ->
+                                                s.copy(id = ir.rooznegar.planner.model.newId("sub"), isDone = false)
+                                            }
+                                            val newTask = ir.rooznegar.planner.model.TaskItem(
+                                                id = newTaskId,
+                                                date = targetDate,
+                                                type = task.type,
+                                                startTime = if (task.type == "hourly") task.startTime else null,
+                                                endTime = if (task.type == "hourly") task.endTime else null,
+                                                title = task.title,
+                                                isDone = false,
+                                                categoryId = task.categoryId,
+                                                goalId = task.goalId,
+                                                resultNote = "",
+                                                priority = task.priority,
+                                                isStarred = false,
+                                                estimatedMinutes = task.estimatedMinutes,
+                                                actualSeconds = 0,
+                                                subtasks = copiedSubs,
+                                                sortOrder = nextOrder,
+                                                createdAt = nowIso,
+                                                updatedAt = nowIso
                                             )
+                                            val prevCarriedDate = task.carriedToDate
+                                            val prevCarriedId = task.carriedToTaskId
+                                            updateData(data.copy(
+                                                tasks = data.tasks.map {
+                                                    if (it.id == task.id) it.copy(
+                                                        carriedToDate = targetDate,
+                                                        carriedToTaskId = newTaskId,
+                                                        updatedAt = nowIso
+                                                    ) else it
+                                                } + newTask
+                                            ))
+                                            showDeltaUndo(
+                                                Loc.t(lang, "کپی لینک‌شده در ${Jalali.formatShort(targetDate, Loc.isRtl(lang))} ثبت شد", "Linked copy created for ${Jalali.formatShort(targetDate, Loc.isRtl(lang))}")
+                                            ) { cur ->
+                                                cur.copy(
+                                                    tasks = cur.tasks.filterNot { it.id == newTaskId }.map {
+                                                        if (it.id == task.id) it.copy(
+                                                            carriedToDate = prevCarriedDate,
+                                                            carriedToTaskId = prevCarriedId,
+                                                            updatedAt = Storage.nowIso()
+                                                        ) else it
+                                                    }
+                                                )
+                                            }
                                         }
                                     },
                                     onStartFocus = { task ->
@@ -1094,6 +1184,11 @@ class MainActivity : ComponentActivity() {
                                     onUpdateSettings = { pairs ->
                                         val onlyLocal = pairs.keys.isNotEmpty() && pairs.keys.all { Storage.isLocalOnlySettingKey(it) }
                                         updateData(data.withSettings(pairs), preserveUpdatedAt = onlyLocal)
+                                        if (pairs.keys.any { it == "widget_auto_refresh_minutes" }) {
+                                            scope.launch(Dispatchers.IO) {
+                                                RooznegarWidgetProvider.scheduleAutoRefresh(appCtx)
+                                            }
+                                        }
                                     },
                                     onAddCategory = { name, color ->
                                         updateData(data.copy(categories = data.categories + CategoryItem(id = newId("cat"), name = name, color = color, sortOrder = data.categories.size, createdAt = Storage.nowIso())))
@@ -1362,7 +1457,19 @@ class MainActivity : ComponentActivity() {
                                         if (r.id in movedRecIds) r.copy(excludedDates = (r.excludedDates + yIso).distinct()) else r
                                     }
                                 } else cur.recurrenceRules
-                                val base = if (removeOld) cur.tasks.filterNot { selIds.contains(it.id) } else cur.tasks
+                                val base = if (removeOld) {
+                                    cur.tasks.filterNot { selIds.contains(it.id) }
+                                } else {
+                                    val linkMap = selected.indices.associate { idx -> selected[idx].id to moved[idx].id }
+                                    cur.tasks.map { t ->
+                                        val targetId = linkMap[t.id]
+                                        if (targetId != null) t.copy(
+                                            carriedToDate = tIso,
+                                            carriedToTaskId = targetId,
+                                            updatedAt = nowTs
+                                        ) else t
+                                    }
+                                }
                                 updateData(cur.copy(tasks = base + moved, recurrenceRules = nextRules))
                                 toast(Loc.t(lang, "${Jalali.toPersianDigits(moved.size)} کار منتقل شد", "${moved.size} tasks moved"))
                             },

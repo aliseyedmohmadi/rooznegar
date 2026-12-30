@@ -680,6 +680,11 @@ fun SettingsScreen(
     val remEnabled = data.getSetting("reminders_enabled", "1") == "1"
     val remLead = data.getIntSetting("reminder_lead_minutes", 10, 0, 120)
     val wgThemeMode = data.getSetting("widget_theme_mode", "match")
+    val wgOpacity = data.getSetting("widget_opacity", "0.92").toFloatOrNull() ?: 0.92f
+    val wgShowDone = data.getSetting("widget_show_completed", "1") == "1"
+    val wgShowMeta = data.getSetting("widget_show_meta", "1") == "1"
+    val wgShowFilterBar = data.getSetting("widget_show_filter_bar", "1") == "1"
+    val wgAutoRefresh = data.getIntSetting("widget_auto_refresh_minutes", 30, 0, 240)
     var cloudUrl by remember(data.settings["cloud_sync_url"]) { mutableStateOf(data.getSetting("cloud_sync_url", "")) }
     var cloudTok by remember(data.settings["cloud_sync_token"]) { mutableStateOf(data.getSetting("cloud_sync_token", "")) }
     var showCloudTok by remember { mutableStateOf(false) }
@@ -755,6 +760,65 @@ fun SettingsScreen(
                         ) { Text(lbl, style = MaterialTheme.typography.labelSmall, color = if (sel) palette.accent else palette.textSecondary) }
                     }
                 }
+                Text(Loc.t(lang, "شفافیت پس‌زمینه ویجت:", "Widget Opacity:"), style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "0.72" to Loc.digits(lang, "72%"),
+                        "0.85" to Loc.digits(lang, "85%"),
+                        "0.92" to Loc.digits(lang, "92%"),
+                        "1.00" to Loc.digits(lang, "100%")
+                    ).forEach { (valStr, lbl) ->
+                        val sel = kotlin.math.abs(wgOpacity - (valStr.toFloatOrNull() ?: 0.92f)) < 0.04f
+                        Box(
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                                .background(if (sel) palette.accentSoft else palette.surfaceSubtle)
+                                .border(1.dp, if (sel) palette.accent else palette.border, RoundedCornerShape(10.dp))
+                                .clickable { onUpdateSettings(mapOf("widget_opacity" to valStr)) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) { Text(lbl, style = MaterialTheme.typography.labelSmall, color = if (sel) palette.accent else palette.text) }
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(Loc.t(lang, "نمایش کارهای انجام‌شده در ویجت", "Show completed tasks in widget"), style = MaterialTheme.typography.bodySmall, color = palette.text)
+                    Switch(checked = wgShowDone, onCheckedChange = { onUpdateSettings(mapOf("widget_show_completed" to if (it) "1" else "0")) })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(Loc.t(lang, "نمایش ساعت، دسته و برچسب عقب‌افتاده", "Show time, category & overdue badge"), style = MaterialTheme.typography.bodySmall, color = palette.text)
+                    Switch(checked = wgShowMeta, onCheckedChange = { onUpdateSettings(mapOf("widget_show_meta" to if (it) "1" else "0")) })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(Loc.t(lang, "نمایش نوار فیلتر در بالای ویجت", "Show filter bar in widget header"), style = MaterialTheme.typography.bodySmall, color = palette.text)
+                    Switch(checked = wgShowFilterBar, onCheckedChange = { onUpdateSettings(mapOf("widget_show_filter_bar" to if (it) "1" else "0")) })
+                }
+                Text(Loc.t(lang, "بروزرسانی خودکار ویجت (پس‌زمینه):", "Auto-refresh interval (background):"), style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        0 to Loc.t(lang, "فقط با برنامه", "App only"),
+                        15 to Loc.t(lang, "۱۵ دقیقه", "15m"),
+                        30 to Loc.t(lang, "۳۰ دقیقه", "30m"),
+                        60 to Loc.t(lang, "۱ ساعت", "1h")
+                    ).forEach { (mins, lbl) ->
+                        val sel = wgAutoRefresh == mins
+                        Box(
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                                .background(if (sel) palette.accentSoft else palette.surfaceSubtle)
+                                .border(1.dp, if (sel) palette.accent else palette.border, RoundedCornerShape(10.dp))
+                                .clickable { onUpdateSettings(mapOf("widget_auto_refresh_minutes" to mins.toString())) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) { Text(lbl, style = MaterialTheme.typography.labelSmall, color = if (sel) palette.accent else palette.text) }
+                    }
+                }
+                Text(
+                    Loc.t(
+                        lang,
+                        "ویجت با هر تغییر در برنامه یا همگام‌سازی ابری به‌صورت خودکار و فوری به‌روز می‌شود.",
+                        "Widget updates automatically and immediately whenever tasks or cloud sync change."
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textMuted
+                )
             }
         }
 
@@ -1097,14 +1161,22 @@ private fun CategoriesBrowserBody(
     val palette = LocalRoozPalette.current
     val isRtl = Loc.isRtl(lang)
     var selectedCatId by remember { mutableStateOf<String?>(data.categories.firstOrNull()?.id) }
+    var showCarriedHistory by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var colorIdx by remember { mutableStateOf(0) }
 
-    val filteredTasks = remember(data.tasks, selectedCatId) {
+    val catAllTasks = remember(data.tasks, selectedCatId) {
         data.tasks.filter {
             if (selectedCatId == "__none__") it.categoryId.isNullOrBlank()
             else it.categoryId == selectedCatId
-        }.sortedByDescending { it.date }
+        }
+    }
+    val carriedCount = remember(catAllTasks) { catAllTasks.count { !it.carriedToDate.isNullOrBlank() } }
+    val activeCatTasks = remember(catAllTasks) { catAllTasks.filter { it.carriedToDate.isNullOrBlank() } }
+    val filteredTasks = remember(catAllTasks, showCarriedHistory) {
+        catAllTasks
+            .filter { showCarriedHistory || it.carriedToDate.isNullOrBlank() }
+            .sortedByDescending { it.date }
     }
 
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1113,7 +1185,7 @@ private fun CategoriesBrowserBody(
                 data.categories.forEach { cat ->
                     val c = parseHexColor(cat.color, palette.accent)
                     val sel = selectedCatId == cat.id
-                    val cnt = data.tasks.count { it.categoryId == cat.id }
+                    val cnt = data.tasks.count { it.categoryId == cat.id && it.carriedToDate.isNullOrBlank() }
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(99.dp))
@@ -1128,7 +1200,7 @@ private fun CategoriesBrowserBody(
                         Text("${cat.name} (${Loc.digits(lang, cnt)})", style = MaterialTheme.typography.labelMedium, color = palette.text)
                     }
                 }
-                val noneCnt = data.tasks.count { it.categoryId.isNullOrBlank() }
+                val noneCnt = data.tasks.count { it.categoryId.isNullOrBlank() && it.carriedToDate.isNullOrBlank() }
                 val noneSel = selectedCatId == "__none__"
                 Box(
                     modifier = Modifier
@@ -1171,12 +1243,51 @@ private fun CategoriesBrowserBody(
             val activeCat = data.categories.firstOrNull { it.id == selectedCatId }
             if (activeCat != null) {
                 item {
+                    val activeDone = activeCatTasks.count { it.isDone }
+                    val activeTotal = activeCatTasks.size
+                    val pct = if (activeTotal == 0) 0 else kotlin.math.round(activeDone * 100f / activeTotal).toInt()
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(activeCat.name, style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        Column {
+                            Text(activeCat.name, style = MaterialTheme.typography.titleMedium, color = palette.text)
+                            Text(
+                                Loc.t(
+                                    lang,
+                                    "${Loc.digits(lang, activeDone)}/${Loc.digits(lang, activeTotal)} انجام‌شده (${Loc.digits(lang, pct)}%)",
+                                    "$activeDone/$activeTotal done ($pct%)"
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textMuted
+                            )
+                        }
                         TextButton(onClick = { onDeleteCategory(activeCat.id); selectedCatId = null }) {
                             Text(Loc.t(lang, "حذف دسته", "Delete"), color = palette.danger)
                         }
                     }
+                }
+            }
+        }
+        if (carriedCount > 0 || showCarriedHistory) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.surfaceSubtle)
+                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                        .clickable { showCarriedHistory = !showCarriedHistory }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        Loc.t(
+                            lang,
+                            "نمایش تاریخچه منتقل‌شده‌ها (${Loc.digits(lang, carriedCount)})",
+                            "Show carried-over history ($carriedCount)"
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.textSecondary
+                    )
+                    Switch(checked = showCarriedHistory, onCheckedChange = { showCarriedHistory = it })
                 }
             }
         }
@@ -1186,6 +1297,7 @@ private fun CategoriesBrowserBody(
             }
         } else {
             items(filteredTasks, key = { it.id }) { t ->
+                val isCarried = !t.carriedToDate.isNullOrBlank()
                 Surface(
                     shape = RoundedCornerShape(13.dp),
                     color = palette.surface,
@@ -1193,10 +1305,20 @@ private fun CategoriesBrowserBody(
                 ) {
                     Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(t.title, style = MaterialTheme.typography.bodyMedium, color = if (t.isDone) palette.textMuted else palette.text)
-                            Text(Jalali.formatShort(t.date, isRtl), style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                            Text(
+                                t.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (t.isDone || isCarried) palette.textMuted else palette.text
+                            )
+                            val meta = if (isCarried) {
+                                "${Jalali.formatShort(t.date, isRtl)} • " +
+                                    Loc.t(lang, "منتقل‌شده به ${Jalali.formatShort(t.carriedToDate!!, isRtl)}", "Carried to ${Jalali.formatShort(t.carriedToDate!!, isRtl)}")
+                            } else {
+                                Jalali.formatShort(t.date, isRtl)
+                            }
+                            Text(meta, style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                         }
-                        Text(if (t.isDone) "✓" else "○", color = if (t.isDone) palette.success else palette.accent)
+                        Text(if (t.isDone) "✓" else if (isCarried) "→" else "○", color = if (t.isDone) palette.success else if (isCarried) palette.textMuted else palette.accent)
                     }
                 }
             }

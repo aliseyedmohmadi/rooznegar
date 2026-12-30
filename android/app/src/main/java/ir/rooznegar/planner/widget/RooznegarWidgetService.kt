@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Paint
+import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 import ir.rooznegar.planner.R
@@ -23,6 +24,7 @@ class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.
         val items: List<TaskItem> = emptyList(),
         val lang: String = "fa",
         val isDark: Boolean = false,
+        val showMeta: Boolean = true,
         val data: AppData = AppData(),
         val today: String = Jalali.todayIso()
     )
@@ -49,11 +51,14 @@ class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.
             else -> themeId == "dark"
         }
         val filter = loaded.getSetting("widget_filter", "today_overdue")
+        val showCompleted = loaded.getSetting("widget_show_completed", "1") == "1"
+        val showMeta = loaded.getSetting("widget_show_meta", "1") == "1"
         val today = Jalali.todayIso()
         snapshot = WidgetSnapshot(
-            items = filterTasks(loaded, filter, today),
+            items = filterTasks(loaded, filter, today, showCompleted),
             lang = lang,
             isDark = isDark,
+            showMeta = showMeta,
             data = loaded,
             today = today
         )
@@ -100,20 +105,29 @@ class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.
         rv.setTextViewText(R.id.widget_item_check, if (task.isDone) "✓" else "○")
         rv.setTextColor(R.id.widget_item_check, checkColor)
 
-        val metaParts = mutableListOf<String>()
-        if (isOverdue) metaParts.add(Loc.t(lang, "عقب‌افتاده", "Overdue"))
-        else if (task.date != today) metaParts.add(Jalali.formatShort(task.date, Loc.isRtl(lang)))
-        if (task.type == "hourly" && !task.startTime.isNullOrBlank()) {
-            val start = task.startTime.orEmpty()
-            val end = task.endTime.orEmpty()
-            val range = if (end.isNotBlank()) "\u200E$start–$end\u200E" else "\u200E$start\u200E"
-            metaParts.add(Loc.digits(lang, range))
+        if (snap.showMeta) {
+            val metaParts = mutableListOf<String>()
+            if (isOverdue) metaParts.add(Loc.t(lang, "عقب‌افتاده", "Overdue"))
+            else if (task.date != today) metaParts.add(Jalali.formatShort(task.date, Loc.isRtl(lang)))
+            if (task.type == "hourly" && !task.startTime.isNullOrBlank()) {
+                val start = task.startTime.orEmpty()
+                val end = task.endTime.orEmpty()
+                val range = if (end.isNotBlank()) "\u200E$start–$end\u200E" else "\u200E$start\u200E"
+                metaParts.add(Loc.digits(lang, range))
+            }
+            task.categoryId?.let { cid ->
+                snap.data.categories.firstOrNull { it.id == cid }?.let { metaParts.add("#${it.name}") }
+            }
+            if (metaParts.isNotEmpty()) {
+                rv.setTextViewText(R.id.widget_item_meta, metaParts.joinToString(" • "))
+                rv.setTextColor(R.id.widget_item_meta, metaColor)
+                rv.setViewVisibility(R.id.widget_item_meta, View.VISIBLE)
+            } else {
+                rv.setViewVisibility(R.id.widget_item_meta, View.GONE)
+            }
+        } else {
+            rv.setViewVisibility(R.id.widget_item_meta, View.GONE)
         }
-        task.categoryId?.let { cid ->
-            snap.data.categories.firstOrNull { it.id == cid }?.let { metaParts.add("#${it.name}") }
-        }
-        rv.setTextViewText(R.id.widget_item_meta, metaParts.joinToString(" • "))
-        rv.setTextColor(R.id.widget_item_meta, metaColor)
 
         val toggleFill = Intent().apply {
             action = RooznegarWidgetProvider.ACTION_TOGGLE_TASK
@@ -136,14 +150,20 @@ class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.
     override fun hasStableIds(): Boolean = false
 
     companion object {
-        fun filterTasks(data: AppData, filter: String, today: String): List<TaskItem> {
+        fun filterTasks(
+            data: AppData,
+            filter: String,
+            today: String,
+            showCompleted: Boolean = true
+        ): List<TaskItem> {
+            val active = data.tasks.filter { it.carriedToDate.isNullOrBlank() }
             val list = when (filter) {
-                "today" -> data.tasks.filter { it.date == today }
-                "scheduled" -> data.tasks.filter { !it.isDone && it.type == "hourly" && it.date >= today }
-                "important" -> data.tasks.filter { !it.isDone && (it.isStarred || it.priority == "high") }
-                "all" -> data.tasks.filter { !it.isDone }
-                else -> data.tasks.filter {
-                    it.date == today || (!it.isDone && it.date < today)
+                "today" -> active.filter { it.date == today && (showCompleted || !it.isDone) }
+                "scheduled" -> active.filter { !it.isDone && it.type == "hourly" && it.date >= today }
+                "important" -> active.filter { !it.isDone && (it.isStarred || it.priority == "high") }
+                "all" -> active.filter { !it.isDone }
+                else -> active.filter {
+                    (it.date == today && (showCompleted || !it.isDone)) || (!it.isDone && it.date < today)
                 }
             }
             return list.sortedWith(

@@ -44,7 +44,13 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +66,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -96,7 +103,7 @@ fun DailyScreen(
     onEditTask: (TaskItem) -> Unit,
     onToggleTask: (TaskItem) -> Unit,
     onMoveTaskOrder: (TaskItem, delta: Int) -> Unit,
-    onMoveToTomorrow: (TaskItem) -> Unit,
+    onCarryOrMove: (task: TaskItem, targetDateIso: String, keepCopy: Boolean) -> Unit,
     onStartFocus: (TaskItem) -> Unit,
     onChangeFocusMode: (String) -> Unit,
     onPauseResumeFocus: () -> Unit,
@@ -110,7 +117,9 @@ fun DailyScreen(
     val yesterday = remember(today) { Jalali.addDaysIso(today, -1) }
 
     val dayTasks = remember(data.tasks, selectedDate) { data.tasks.filter { it.date == selectedDate } }
-    val yesterdayUndone = remember(data.tasks, yesterday) { data.tasks.filter { it.date == yesterday && !it.isDone } }
+    val yesterdayUndone = remember(data.tasks, yesterday) {
+        data.tasks.filter { it.date == yesterday && !it.isDone && it.carriedToDate.isNullOrBlank() }
+    }
     val starredTasks = remember(dayTasks) { dayTasks.filter { it.isStarred && !it.isDone } }
     val hourlyTasks = remember(dayTasks) {
         dayTasks.filter { it.type == "hourly" }.sortedBy { it.startTime ?: "99:99" }
@@ -422,7 +431,9 @@ fun DailyScreen(
                     onToggle = { onToggleTask(task) },
                     onEdit = { onEditTask(task) },
                     onFocus = { onStartFocus(task) },
-                    onMoveTomorrow = { onMoveToTomorrow(task) }
+                    todayIso = today,
+                    onJumpToDate = onChangeDate,
+                    onCarryOrMove = { target, keepCopy -> onCarryOrMove(task, target, keepCopy) }
                 )
             }
         }
@@ -452,7 +463,9 @@ fun DailyScreen(
                     onToggle = { onToggleTask(task) },
                     onEdit = { onEditTask(task) },
                     onFocus = { onStartFocus(task) },
-                    onMoveTomorrow = { onMoveToTomorrow(task) }
+                    todayIso = today,
+                    onJumpToDate = onChangeDate,
+                    onCarryOrMove = { target, keepCopy -> onCarryOrMove(task, target, keepCopy) }
                 )
             }
         }
@@ -562,9 +575,15 @@ private fun TaskCardRow(
     onToggle: () -> Unit,
     onEdit: () -> Unit,
     onFocus: () -> Unit,
-    onMoveTomorrow: () -> Unit
+    todayIso: String = Jalali.todayIso(),
+    onJumpToDate: (String) -> Unit = {},
+    onCarryOrMove: (targetDateIso: String, keepCopy: Boolean) -> Unit
 ) {
     val palette = LocalRoozPalette.current
+    val isRtl = Loc.isRtl(lang)
+    val isPastTask = task.date < todayIso && !task.isDone
+    val isCarried = !task.carriedToDate.isNullOrBlank()
+    var showCarryMenu by remember { mutableStateOf(false) }
     val priorityColor = when (task.priority) {
         "high" -> palette.danger
         "low" -> palette.success
@@ -577,6 +596,7 @@ private fun TaskCardRow(
         color = if (isFocused) palette.accentSoft else palette.surface,
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (isCarried && !task.isDone) 0.72f else 1f)
             .border(1.dp, if (isFocused) palette.accent else palette.border, RoundedCornerShape(15.dp))
             .clickable { onEdit() }
     ) {
@@ -657,6 +677,26 @@ private fun TaskCardRow(
                     if (task.subtasks.isNotEmpty()) {
                         Text("${Loc.digits(lang, subDone)}/${Loc.digits(lang, task.subtasks.size)}", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                     }
+                    if (!task.carriedToDate.isNullOrBlank()) {
+                        val cDate = task.carriedToDate
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(palette.surfaceSubtle)
+                                .border(1.dp, palette.border, RoundedCornerShape(99.dp))
+                                .clickable { onJumpToDate(cDate) }
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = palette.textMuted, modifier = Modifier.size(10.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                Loc.t(lang, "منتقل‌شده به ${Jalali.formatShort(cDate, isRtl)}", "Carried to ${Jalali.formatShort(cDate, isRtl)}"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textMuted
+                            )
+                        }
+                    }
                 }
                 if (task.resultNote.isNotBlank()) {
                     Text(task.resultNote, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -677,8 +717,50 @@ private fun TaskCardRow(
                 }
             }
             if (!task.isDone) {
-                IconButton(onClick = onMoveTomorrow, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, Loc.t(lang, "انتقال به فردا", "Move to Tomorrow"), tint = palette.textMuted, modifier = Modifier.size(17.dp))
+                Box {
+                    IconButton(onClick = { showCarryMenu = true }, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowForward,
+                            Loc.t(lang, if (isPastTask) "انتقال به امروز یا فردا" else "انتقال یا کپی به روز بعد", if (isPastTask) "Move to Today or Tomorrow" else "Move or Copy Next"),
+                            tint = if (isPastTask) palette.accent else palette.textMuted,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showCarryMenu,
+                        onDismissRequest = { showCarryMenu = false }
+                    ) {
+                        val tomorrowIso = Jalali.addDaysIso(todayIso, 1)
+                        if (isPastTask) {
+                            DropdownMenuItem(
+                                text = { Text(Loc.t(lang, "انتقال به امروز (${Jalali.formatShort(todayIso, isRtl)})", "Move to Today (${Jalali.formatShort(todayIso, isRtl)})")) },
+                                onClick = { showCarryMenu = false; onCarryOrMove(todayIso, false) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(Loc.t(lang, "انتقال به فردا (${Jalali.formatShort(tomorrowIso, isRtl)})", "Move to Tomorrow (${Jalali.formatShort(tomorrowIso, isRtl)})")) },
+                                onClick = { showCarryMenu = false; onCarryOrMove(tomorrowIso, false) }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text(Loc.t(lang, "کپی به امروز (حفظ سابقه)", "Copy to Today (keep history)")) },
+                                onClick = { showCarryMenu = false; onCarryOrMove(todayIso, true) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(Loc.t(lang, "کپی به فردا (حفظ سابقه)", "Copy to Tomorrow (keep history)")) },
+                                onClick = { showCarryMenu = false; onCarryOrMove(tomorrowIso, true) }
+                            )
+                        } else {
+                            val nextIso = Jalali.addDaysIso(task.date, 1)
+                            DropdownMenuItem(
+                                text = { Text(Loc.t(lang, "انتقال به ${Jalali.formatShort(nextIso, isRtl)}", "Move to ${Jalali.formatShort(nextIso, isRtl)}")) },
+                                onClick = { showCarryMenu = false; onCarryOrMove(nextIso, false) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(Loc.t(lang, "کپی به ${Jalali.formatShort(nextIso, isRtl)} (حفظ سابقه)", "Copy to ${Jalali.formatShort(nextIso, isRtl)} (keep history)")) },
+                                onClick = { showCarryMenu = false; onCarryOrMove(nextIso, true) }
+                            )
+                        }
+                    }
                 }
                 IconButton(onClick = onFocus, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Rounded.Timer, Loc.t(lang, "تایمر", "Focus"), tint = if (isFocused) palette.accent else palette.textMuted, modifier = Modifier.size(18.dp))
