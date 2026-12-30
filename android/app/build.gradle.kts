@@ -10,7 +10,7 @@ android {
 
     defaultConfig {
         applicationId = "ir.rooznegar.planner"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 35
         versionCode = 320
         versionName = "3.2.0"

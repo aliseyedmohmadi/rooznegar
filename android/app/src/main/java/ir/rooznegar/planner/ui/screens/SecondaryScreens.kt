@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,9 +22,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
@@ -32,6 +37,8 @@ import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Today
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
@@ -48,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,12 +65,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import java.io.File
 import ir.rooznegar.planner.core.Jalali
 import ir.rooznegar.planner.core.Loc
 import ir.rooznegar.planner.data.SecurityHelper
 import ir.rooznegar.planner.model.AppData
 import ir.rooznegar.planner.model.CategoryPaletteColors
+import ir.rooznegar.planner.model.FormatHelper
 import ir.rooznegar.planner.model.GoalItem
 import ir.rooznegar.planner.model.HabitHelper
 import ir.rooznegar.planner.model.HabitItem
@@ -77,14 +91,16 @@ import ir.rooznegar.planner.ui.theme.parseHexColor
 fun InboxScreen(
     lang: String,
     items: List<InboxItem>,
+    categories: List<ir.rooznegar.planner.model.CategoryItem> = emptyList(),
     onAdd: (title: String, note: String) -> Unit,
+    onEdit: (InboxItem) -> Unit,
     onMoveToDate: (InboxItem, String) -> Unit,
     onDelete: (InboxItem) -> Unit
 ) {
     val palette = LocalRoozPalette.current
     var draft by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
-    val today = remember { Jalali.todayIso() }
+    val today = Jalali.todayIso()
     val tomorrow = remember(today) { Jalali.addDaysIso(today, 1) }
 
     LazyColumn(
@@ -153,11 +169,21 @@ fun InboxScreen(
                 Surface(
                     shape = RoundedCornerShape(15.dp),
                     color = palette.surface,
-                    modifier = Modifier.fillMaxWidth().border(1.dp, palette.border, RoundedCornerShape(15.dp))
+                    modifier = Modifier.fillMaxWidth().border(1.dp, palette.border, RoundedCornerShape(15.dp)).clickable { onEdit(item) }
                 ) {
                     Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.title, style = MaterialTheme.typography.bodyLarge, color = palette.text)
+                            val cat = item.categoryId?.let { cid -> categories.firstOrNull { it.id == cid } }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (cat != null) {
+                                    Text("#${cat.name}", style = MaterialTheme.typography.labelSmall, color = parseHexColor(cat.color, palette.accent))
+                                }
+                                if (item.subtasks.isNotEmpty()) {
+                                    val sd = item.subtasks.count { it.isDone }
+                                    Text("${Loc.digits(lang, sd)}/${Loc.digits(lang, item.subtasks.size)}", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                                }
+                            }
                             if (item.note.isNotBlank()) Text(item.note, style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                         }
                         IconButton(onClick = { onMoveToDate(item, today) }, modifier = Modifier.size(34.dp)) {
@@ -188,41 +214,47 @@ fun GoalsHabitsHubScreen(
     onToggleHabitDate: (String, String) -> Unit,
     onDeleteHabit: (HabitItem) -> Unit,
     onAddRecurrence: (title: String, type: String, startTime: String?, endTime: String?, days: List<Int>) -> Unit,
+    onEditRecurrence: (RecurrenceRule) -> Unit,
     onToggleRecurrenceActive: (RecurrenceRule) -> Unit,
-    onDeleteRecurrence: (RecurrenceRule) -> Unit
+    onDeleteRecurrence: (RecurrenceRule) -> Unit,
+    onJumpToTaskDate: (String) -> Unit,
+    onAddCategory: (String, String) -> Unit,
+    onDeleteCategory: (String) -> Unit
 ) {
     val palette = LocalRoozPalette.current
-    var subTab by remember { mutableStateOf("goals") } // goals | habits | recurring
+    var subTab by remember { mutableStateOf("goals") } // goals | habits | recurring | categories
 
     Column(modifier = Modifier.fillMaxSize().background(palette.bg)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             listOf(
                 "goals" to Loc.t(lang, "اهداف", "Goals"),
                 "habits" to Loc.t(lang, "عادت‌ها", "Habits"),
-                "recurring" to Loc.t(lang, "تکرارشونده", "Recurring")
+                "recurring" to Loc.t(lang, "تکرار", "Repeat"),
+                "categories" to Loc.t(lang, "دسته‌ها", "Categories")
             ).forEach { (id, lbl) ->
                 val sel = subTab == id
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(11.dp))
                         .background(if (sel) palette.accent else palette.surface)
-                        .border(1.dp, if (sel) palette.accent else palette.border, RoundedCornerShape(12.dp))
+                        .border(1.dp, if (sel) palette.accent else palette.border, RoundedCornerShape(11.dp))
                         .clickable { subTab = id }
-                        .padding(vertical = 9.dp),
+                        .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(lbl, color = if (sel) palette.accentText else palette.textSecondary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+                    Text(lbl, color = if (sel) palette.accentText else palette.textSecondary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
 
         when (subTab) {
             "habits" -> HabitsBody(lang, data.habits, data.habitLogs, onAddHabit, onToggleHabitDate, onDeleteHabit)
-            "recurring" -> RecurringBody(lang, data.recurrenceRules, onAddRecurrence, onToggleRecurrenceActive, onDeleteRecurrence)
+            "recurring" -> RecurringBody(lang, data.recurrenceRules, onAddRecurrence, onEditRecurrence, onToggleRecurrenceActive, onDeleteRecurrence)
+            "categories" -> CategoriesBrowserBody(lang, data, onJumpToTaskDate, onAddCategory, onDeleteCategory)
             else -> GoalsBody(lang, data, onAddGoal, onToggleArchiveGoal, onDeleteGoal)
         }
     }
@@ -340,7 +372,7 @@ private fun HabitsBody(
 ) {
     val palette = LocalRoozPalette.current
     var draft by remember { mutableStateOf("") }
-    val today = remember { Jalali.todayIso() }
+    val today = Jalali.todayIso()
     val last7 = remember(today) { (6 downTo 0).map { Jalali.addDaysIso(today, -it) } }
     val isRtl = Loc.isRtl(lang)
 
@@ -370,6 +402,11 @@ private fun HabitsBody(
             val hc = parseHexColor(habit.color, palette.success)
             val streak = HabitHelper.currentStreak(logs, habit.id, today)
             val best = HabitHelper.bestStreak(logs, habit.id)
+            var showHeatmap by remember { mutableStateOf(false) }
+            val jNow = remember { Jalali.isoToJalali(today) }
+            var hmYear by remember { mutableIntStateOf(jNow.year) }
+            var hmMonth by remember { mutableIntStateOf(jNow.month) }
+
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = palette.surface,
@@ -387,6 +424,9 @@ private fun HabitsBody(
                             Icon(Icons.Rounded.LocalFireDepartment, null, tint = palette.warning, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(3.dp))
                             Text(Loc.digits(lang, streak), style = MaterialTheme.typography.labelSmall, color = palette.warning, fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(onClick = { showHeatmap = !showHeatmap }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Rounded.CalendarMonth, Loc.t(lang, "تقویم ماهانه", "Monthly heatmap"), tint = if (showHeatmap) hc else palette.textMuted, modifier = Modifier.size(18.dp))
                         }
                         IconButton(onClick = { onDeleteHabit(habit) }, modifier = Modifier.size(30.dp)) {
                             Icon(Icons.Rounded.DeleteOutline, null, tint = palette.textMuted, modifier = Modifier.size(18.dp))
@@ -411,6 +451,56 @@ private fun HabitsBody(
                             }
                         }
                     }
+                    if (showHeatmap) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(palette.surfaceSubtle).padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                IconButton(onClick = { val (y, m) = Jalali.shiftMonth(hmYear, hmMonth, -1); hmYear = y; hmMonth = m }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, null, tint = palette.textSecondary)
+                                }
+                                Text(Jalali.formatMonthTitle(hmYear, hmMonth, isRtl), style = MaterialTheme.typography.labelLarge, color = palette.text)
+                                IconButton(onClick = { val (y, m) = Jalali.shiftMonth(hmYear, hmMonth, 1); hmYear = y; hmMonth = m }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = palette.textSecondary)
+                                }
+                            }
+                            val firstIso = Jalali.jalaliToIso(hmYear, hmMonth, 1)
+                            val offset = Jalali.getIranianWeekday(firstIso)
+                            val len = Jalali.monthLength(hmYear, hmMonth)
+                            val rows = (offset + len + 6) / 7
+                            val wds = if (isRtl) Jalali.weekdayShort else Jalali.weekdayShortEn
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                wds.forEach { w -> Text(w, modifier = Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall, color = palette.textMuted) }
+                            }
+                            for (r in 0 until rows) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    for (c in 0 until 7) {
+                                        val dNum = r * 7 + c - offset + 1
+                                        if (dNum in 1..len) {
+                                            val iso = Jalali.jalaliToIso(hmYear, hmMonth, dNum)
+                                            val done = HabitHelper.isDoneOnDate(logs, habit.id, iso)
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .aspectRatio(1f)
+                                                    .padding(1.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(if (done) hc else palette.surface)
+                                                    .border(if (iso == today && !done) 1.dp else 0.dp, if (iso == today && !done) hc else Color.Transparent, RoundedCornerShape(6.dp))
+                                                    .clickable { onToggleHabitDate(habit.id, iso) },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(Loc.digits(lang, dNum), style = MaterialTheme.typography.labelSmall, color = if (done) Color.White else palette.text)
+                                            }
+                                        } else {
+                                            Spacer(Modifier.weight(1f).aspectRatio(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Text(Loc.t(lang, "بهترین رکورد: ${Jalali.toPersianDigits(best)} روز", "Best streak: $best days"), style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                 }
             }
@@ -424,6 +514,7 @@ private fun RecurringBody(
     lang: String,
     rules: List<RecurrenceRule>,
     onAdd: (title: String, type: String, startTime: String?, endTime: String?, days: List<Int>) -> Unit,
+    onEdit: (RecurrenceRule) -> Unit,
     onToggleActive: (RecurrenceRule) -> Unit,
     onDelete: (RecurrenceRule) -> Unit
 ) {
@@ -466,6 +557,10 @@ private fun RecurringBody(
                             OutlinedTextField(value = end, onValueChange = { end = it }, label = { Text(Loc.t(lang, "پایان", "End")) }, singleLine = true, modifier = Modifier.weight(1f))
                         }
                     }
+                    var timeErr by remember { mutableStateOf("") }
+                    if (timeErr.isNotBlank()) {
+                        Text(timeErr, style = MaterialTheme.typography.labelSmall, color = palette.danger)
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         val labels = if (isRtl) Jalali.weekdayShort else Jalali.weekdayShortEn
                         for (i in 0..6) {
@@ -482,7 +577,24 @@ private fun RecurringBody(
                         onClick = {
                             val t = title.trim()
                             if (t.isNotEmpty()) {
-                                onAdd(t, type, if (type == "hourly") start.trim() else null, if (type == "hourly") end.trim() else null, days.toList())
+                                var normStart: String? = null
+                                var normEnd: String? = null
+                                if (type == "hourly") {
+                                    normStart = FormatHelper.normalizeTimeHHmm(start)
+                                    normEnd = FormatHelper.normalizeTimeHHmm(end)
+                                    val sm = FormatHelper.parseTimeMinutes(normStart)
+                                    val em = FormatHelper.parseTimeMinutes(normEnd)
+                                    if (normStart == null || normEnd == null || sm == null || em == null) {
+                                        timeErr = Loc.t(lang, "فرمت ساعت نامعتبر است (مثال: 09:30).", "Invalid time format (e.g. 09:30).")
+                                        return@Button
+                                    }
+                                    if (em <= sm) {
+                                        timeErr = Loc.t(lang, "ساعت پایان باید بعد از شروع باشد.", "End time must be after start time.")
+                                        return@Button
+                                    }
+                                }
+                                timeErr = ""
+                                onAdd(t, type, if (type == "hourly") normStart else null, if (type == "hourly") normEnd else null, days.toList())
                                 title = ""
                                 days.clear()
                             }
@@ -498,7 +610,7 @@ private fun RecurringBody(
             Surface(
                 shape = RoundedCornerShape(15.dp),
                 color = palette.surface,
-                modifier = Modifier.fillMaxWidth().border(1.dp, palette.border, RoundedCornerShape(15.dp))
+                modifier = Modifier.fillMaxWidth().border(1.dp, palette.border, RoundedCornerShape(15.dp)).clickable { onEdit(rule) }
             ) {
                 Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -538,6 +650,8 @@ fun SettingsScreen(
     onPinWidgetClick: () -> Unit,
     onRefreshWidgetClick: () -> Unit,
     onRunAutoBackupNow: () -> Unit,
+    autoBackupFiles: List<File>,
+    onRestoreAutoBackup: (File) -> Unit,
     onCloudSyncAction: (mode: String, url: String, token: String) -> Unit,
     onOpenExportDialog: () -> Unit,
     onImportJson: () -> Unit
@@ -561,6 +675,7 @@ fun SettingsScreen(
     val wgThemeMode = data.getSetting("widget_theme_mode", "match")
     var cloudUrl by remember(data.settings["cloud_sync_url"]) { mutableStateOf(data.getSetting("cloud_sync_url", "")) }
     var cloudTok by remember(data.settings["cloud_sync_token"]) { mutableStateOf(data.getSetting("cloud_sync_token", "")) }
+    var showCloudTok by remember { mutableStateOf(false) }
     val wgFilter = data.getSetting("widget_filter", "today_overdue")
     val lockOn = SecurityHelper.isAppLockEnabled(data)
 
@@ -608,7 +723,7 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
                                 .background(if (sel) palette.accentSoft else palette.surfaceSubtle)
                                 .border(1.dp, if (sel) palette.accent else palette.border, RoundedCornerShape(10.dp))
-                                .clickable { onUpdateSettings(mapOf("widget_theme_mode" to id)); onRefreshWidgetClick() }
+                                .clickable { onUpdateSettings(mapOf("widget_theme_mode" to id)) }
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) { Text(lbl, style = MaterialTheme.typography.labelMedium, color = if (sel) palette.accent else palette.text) }
@@ -628,7 +743,7 @@ fun SettingsScreen(
                             modifier = Modifier.clip(RoundedCornerShape(99.dp))
                                 .background(if (sel) palette.accentSoft else palette.surfaceSubtle)
                                 .border(1.dp, if (sel) palette.accent else palette.border, RoundedCornerShape(99.dp))
-                                .clickable { onUpdateSettings(mapOf("widget_filter" to id)); onRefreshWidgetClick() }
+                                .clickable { onUpdateSettings(mapOf("widget_filter" to id)) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) { Text(lbl, style = MaterialTheme.typography.labelSmall, color = if (sel) palette.accent else palette.textSecondary) }
                     }
@@ -832,6 +947,17 @@ fun SettingsScreen(
                     value = cloudTok,
                     onValueChange = { cloudTok = it },
                     label = { Text(Loc.t(lang, "رمز دسترسی (SYNC_TOKEN)", "Sync Token")) },
+                    visualTransformation = if (showCloudTok) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    trailingIcon = {
+                        IconButton(onClick = { showCloudTok = !showCloudTok }) {
+                            Icon(
+                                if (showCloudTok) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showCloudTok) Loc.t(lang, "مخفی کردن", "Hide") else Loc.t(lang, "نمایش", "Show"),
+                                tint = palette.textSecondary
+                            )
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
@@ -898,12 +1024,149 @@ fun SettingsScreen(
                 TextButton(onClick = onRunAutoBackupNow) {
                     Text(Loc.t(lang, "ایجاد نسخه پشتیبان خودکار همین الان", "Run auto-backup snapshot now"), color = palette.accent)
                 }
+                if (autoBackupFiles.isNotEmpty()) {
+                    Text(Loc.t(lang, "نسخه‌های آماده بازیابی:", "Restore snapshots:"), style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    autoBackupFiles.forEach { file ->
+                        val sizeKb = (file.length() / 1024L).coerceAtLeast(1L)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(palette.surfaceSubtle).padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(file.name.removePrefix("rooznegar-auto-").removeSuffix(".json"), style = MaterialTheme.typography.labelSmall, color = palette.text)
+                                Text("${Loc.digits(lang, sizeKb.toInt())} KB", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                            }
+                            TextButton(onClick = { onRestoreAutoBackup(file) }) {
+                                Text(Loc.t(lang, "بازیابی", "Restore"), color = palette.accent, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
         }
 
         item {
             Text(Loc.t(lang, "روزنگار ۳.۲ — نسخه کامل اندروید", "Rooznegar 3.2 — Full Android Edition"), style = MaterialTheme.typography.labelSmall, color = palette.textMuted, modifier = Modifier.padding(bottom = 80.dp))
         }
+    }
+}
+
+@Composable
+private fun CategoriesBrowserBody(
+    lang: String,
+    data: AppData,
+    onJumpToTaskDate: (String) -> Unit,
+    onAddCategory: (String, String) -> Unit,
+    onDeleteCategory: (String) -> Unit
+) {
+    val palette = LocalRoozPalette.current
+    val isRtl = Loc.isRtl(lang)
+    var selectedCatId by remember { mutableStateOf<String?>(data.categories.firstOrNull()?.id) }
+    var newName by remember { mutableStateOf("") }
+    var colorIdx by remember { mutableStateOf(0) }
+
+    val filteredTasks = remember(data.tasks, selectedCatId) {
+        data.tasks.filter {
+            if (selectedCatId == "__none__") it.categoryId.isNullOrBlank()
+            else it.categoryId == selectedCatId
+        }.sortedByDescending { it.date }
+    }
+
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                data.categories.forEach { cat ->
+                    val c = parseHexColor(cat.color, palette.accent)
+                    val sel = selectedCatId == cat.id
+                    val cnt = data.tasks.count { it.categoryId == cat.id }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(if (sel) c.copy(alpha = 0.2f) else palette.surface)
+                            .border(1.dp, if (sel) c else palette.border, RoundedCornerShape(99.dp))
+                            .clickable { selectedCatId = cat.id }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(c))
+                        Spacer(Modifier.width(6.dp))
+                        Text("${cat.name} (${Loc.digits(lang, cnt)})", style = MaterialTheme.typography.labelMedium, color = palette.text)
+                    }
+                }
+                val noneCnt = data.tasks.count { it.categoryId.isNullOrBlank() }
+                val noneSel = selectedCatId == "__none__"
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(if (noneSel) palette.accentSoft else palette.surface)
+                        .border(1.dp, if (noneSel) palette.accent else palette.border, RoundedCornerShape(99.dp))
+                        .clickable { selectedCatId = "__none__" }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                ) { Text(Loc.t(lang, "بدون دسته (${Jalali.toPersianDigits(noneCnt)})", "None ($noneCnt)"), style = MaterialTheme.typography.labelMedium, color = palette.textSecondary) }
+            }
+        }
+        item {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.surface,
+                modifier = Modifier.fillMaxWidth().border(1.dp, palette.border, RoundedCornerShape(14.dp))
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CategoryPaletteColors.forEachIndexed { i, hex ->
+                            val c = parseHexColor(hex, palette.accent)
+                            Box(
+                                modifier = Modifier.size(22.dp).clip(CircleShape).background(c)
+                                    .border(if (colorIdx == i) 2.5.dp else 0.dp, palette.text, CircleShape)
+                                    .clickable { colorIdx = i }
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = newName, onValueChange = { newName = it }, placeholder = { Text(Loc.t(lang, "دسته جدید…", "New category…")) }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp))
+                        IconButton(onClick = {
+                            val t = newName.trim()
+                            if (t.isNotEmpty()) { onAddCategory(t, CategoryPaletteColors[colorIdx]); newName = "" }
+                        }) { Icon(Icons.Rounded.Add, null, tint = palette.accent) }
+                    }
+                }
+            }
+        }
+        if (selectedCatId != null && selectedCatId != "__none__") {
+            val activeCat = data.categories.firstOrNull { it.id == selectedCatId }
+            if (activeCat != null) {
+                item {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(activeCat.name, style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        TextButton(onClick = { onDeleteCategory(activeCat.id); selectedCatId = null }) {
+                            Text(Loc.t(lang, "حذف دسته", "Delete"), color = palette.danger)
+                        }
+                    }
+                }
+            }
+        }
+        if (filteredTasks.isEmpty()) {
+            item {
+                Text(Loc.t(lang, "کاری در این دسته‌بندی ثبت نشده.", "No tasks in this category."), style = MaterialTheme.typography.bodySmall, color = palette.textMuted, modifier = Modifier.padding(12.dp))
+            }
+        } else {
+            items(filteredTasks, key = { it.id }) { t ->
+                Surface(
+                    shape = RoundedCornerShape(13.dp),
+                    color = palette.surface,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, palette.border, RoundedCornerShape(13.dp)).clickable { onJumpToTaskDate(t.date) }
+                ) {
+                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(t.title, style = MaterialTheme.typography.bodyMedium, color = if (t.isDone) palette.textMuted else palette.text)
+                            Text(Jalali.formatShort(t.date, isRtl), style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                        }
+                        Text(if (t.isDone) "✓" else "○", color = if (t.isDone) palette.success else palette.accent)
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(76.dp)) }
     }
 }
 

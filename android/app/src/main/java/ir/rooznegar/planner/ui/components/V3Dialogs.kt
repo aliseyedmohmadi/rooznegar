@@ -12,15 +12,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Search
@@ -46,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -195,6 +200,7 @@ fun YesterdayReviewDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(16.dp)
                 .border(1.dp, palette.border, RoundedCornerShape(22.dp)),
             shape = RoundedCornerShape(22.dp),
@@ -239,6 +245,7 @@ fun YesterdayReviewDialog(
                     TextButton(onClick = onDismiss) { Text(Loc.t(lang, "انصراف", "Cancel"), color = palette.textSecondary) }
                     Spacer(Modifier.width(8.dp))
                     Button(
+                        enabled = checkedIds.isNotEmpty(),
                         onClick = {
                             onConfirm(undone.filter { checkedIds.contains(it.id) }, removeOld)
                             onDismiss()
@@ -259,6 +266,8 @@ fun DayTemplatesDialog(
     lang: String,
     templates: List<DayTemplate>,
     currentDayTaskCount: Int,
+    onCreateEmptyTemplate: () -> Unit,
+    onEditTemplate: (DayTemplate) -> Unit,
     onSaveCurrentAsTemplate: (String) -> Unit,
     onApplyTemplate: (DayTemplate) -> Unit,
     onDeleteTemplate: (DayTemplate) -> Unit,
@@ -271,13 +280,19 @@ fun DayTemplatesDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(16.dp)
                 .border(1.dp, palette.border, RoundedCornerShape(22.dp)),
             shape = RoundedCornerShape(22.dp),
             color = palette.surfaceElevated
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(Loc.t(lang, "قالب‌های روزانه", "Day Templates"), style = MaterialTheme.typography.titleLarge, color = palette.text)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(Loc.t(lang, "قالب‌های روزانه", "Day Templates"), style = MaterialTheme.typography.titleLarge, color = palette.text)
+                    OutlinedButton(onClick = onCreateEmptyTemplate, shape = RoundedCornerShape(10.dp)) {
+                        Text(Loc.t(lang, "+ قالب جدید", "+ New"), color = palette.accent)
+                    }
+                }
                 if (currentDayTaskCount > 0) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
@@ -318,6 +333,9 @@ fun DayTemplatesDialog(
                                 }
                                 TextButton(onClick = { onApplyTemplate(tpl); onDismiss() }) {
                                     Text(Loc.t(lang, "اعمال", "Apply"), color = palette.accent, fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(onClick = { onEditTemplate(tpl) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Rounded.Edit, null, tint = palette.textSecondary, modifier = Modifier.size(17.dp))
                                 }
                                 IconButton(onClick = { onDeleteTemplate(tpl) }, modifier = Modifier.size(30.dp)) {
                                     Icon(Icons.Rounded.DeleteOutline, null, tint = palette.danger, modifier = Modifier.size(18.dp))
@@ -441,7 +459,7 @@ fun PassphraseDialog(
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
-            modifier = Modifier.fillMaxWidth().border(1.dp, palette.border, RoundedCornerShape(22.dp)),
+            modifier = Modifier.fillMaxWidth().imePadding().border(1.dp, palette.border, RoundedCornerShape(22.dp)),
             shape = RoundedCornerShape(22.dp),
             color = palette.surfaceElevated
         ) {
@@ -453,6 +471,7 @@ fun PassphraseDialog(
                     onValueChange = { p1 = it; err = "" },
                     label = { Text(Loc.t(lang, "رمز / پین (حداقل ۴ نویسه)", "PIN / Passphrase (min 4)")) },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
@@ -463,6 +482,7 @@ fun PassphraseDialog(
                         onValueChange = { p2 = it; err = "" },
                         label = { Text(Loc.t(lang, "تکرار رمز", "Confirm")) },
                         visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
@@ -474,7 +494,7 @@ fun PassphraseDialog(
                     Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = {
-                            if (p1.length < 4) {
+                            if (p1.trim().length < 4) {
                                 err = Loc.t(lang, "حداقل ۴ نویسه لازم است.", "Minimum 4 characters required.")
                                 return@Button
                             }
@@ -499,14 +519,15 @@ fun PassphraseDialog(
 @Composable
 fun AppLockScreen(
     lang: String,
-    onUnlockAttempt: (String) -> Boolean
+    onUnlockAttempt: (String, (Boolean) -> Unit) -> Unit
 ) {
     val palette = LocalRoozPalette.current
     var pin by remember { mutableStateOf("") }
     var wrong by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
 
     Box(
-        modifier = Modifier.fillMaxSize().background(palette.bg).padding(24.dp),
+        modifier = Modifier.fillMaxSize().background(palette.bg).systemBarsPadding().imePadding().padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
@@ -526,6 +547,8 @@ fun AppLockScreen(
                     onValueChange = { pin = it; wrong = false },
                     label = { Text(Loc.t(lang, "پین یا رمز عبور", "PIN / Passphrase")) },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    enabled = !checking,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
@@ -533,15 +556,20 @@ fun AppLockScreen(
                 if (wrong) Text(Loc.t(lang, "رمز نادرست است.", "Incorrect passphrase."), color = palette.danger, style = MaterialTheme.typography.labelSmall)
                 Button(
                     onClick = {
-                        if (!onUnlockAttempt(pin)) {
-                            wrong = true
+                        if (checking) return@Button
+                        checking = true
+                        wrong = false
+                        onUnlockAttempt(pin) { ok ->
+                            checking = false
+                            if (!ok) wrong = true
                         }
                     },
+                    enabled = !checking,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentText),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text(Loc.t(lang, "باز کردن قفل", "Unlock"))
+                    Text(if (checking) Loc.t(lang, "در حال بررسی…", "Verifying…") else Loc.t(lang, "باز کردن قفل", "Unlock"))
                 }
             }
         }

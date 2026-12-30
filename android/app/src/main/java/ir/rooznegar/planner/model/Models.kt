@@ -198,12 +198,12 @@ object PeriodHelper {
         if (!rule.isActive) return false
         if (rule.startDate.isNotBlank() && isoDate < rule.startDate) return false
         if (rule.excludedDates.contains(isoDate)) return false
-        if (rule.daysOfWeek.isEmpty() || rule.daysOfWeek.size >= 7) return true
+        if (rule.daysOfWeek.isEmpty() || rule.daysOfWeek.distinct().size >= 7) return true
         return rule.daysOfWeek.contains(Jalali.getIranianWeekday(isoDate))
     }
 
     fun formatRecurrenceDays(lang: String, rule: RecurrenceRule): String {
-        if (rule.daysOfWeek.isEmpty() || rule.daysOfWeek.size >= 7) {
+        if (rule.daysOfWeek.isEmpty() || rule.daysOfWeek.distinct().size >= 7) {
             return Loc.t(lang, "هر روز", "Every day")
         }
         val isRtl = Loc.isRtl(lang)
@@ -246,13 +246,16 @@ object PeriodHelper {
             .filter { it.date == isoDate && !it.recurrenceId.isNullOrBlank() }
             .mapNotNull { it.recurrenceId }
             .toSet()
+        val existingIds = data.tasks.map { it.id }.toSet()
         val added = mutableListOf<TaskItem>()
         for (rule in data.recurrenceRules) {
             if (!ruleMatchesDate(rule, isoDate)) continue
             if (existingRuleIds.contains(rule.id)) continue
+            val detId = "task-rec-${rule.id}-$isoDate"
+            if (existingIds.contains(detId)) continue
             added.add(
                 TaskItem(
-                    id = newId("task"),
+                    id = detId,
                     date = isoDate,
                     type = rule.type,
                     startTime = rule.startTime,
@@ -275,6 +278,21 @@ object PeriodHelper {
 }
 
 object FormatHelper {
+    fun normalizeTimeHHmm(raw: String): String? {
+        val clean = Jalali.normalizeDigits(raw).trim()
+        val m = Regex("^(\\d{1,2}):(\\d{2})$").matchEntire(clean) ?: return null
+        val h = m.groupValues[1].toIntOrNull() ?: return null
+        val min = m.groupValues[2].toIntOrNull() ?: return null
+        if (h !in 0..23 || min !in 0..59) return null
+        return String.format(java.util.Locale.US, "%02d:%02d", h, min)
+    }
+
+    fun parseTimeMinutes(value: String?): Int? {
+        val norm = normalizeTimeHHmm(value ?: return null) ?: return null
+        val p = norm.split(":")
+        return p[0].toInt() * 60 + p[1].toInt()
+    }
+
     fun isValidTimeHHmm(value: String?): Boolean {
         if (value.isNullOrBlank()) return false
         val m = Regex("^([01]\\d|2[0-3]):([0-5]\\d)$").matchEntire(value.trim())
@@ -300,8 +318,8 @@ object FormatHelper {
         val h = s / 3600
         val m = (s % 3600) / 60
         val sec = s % 60
-        return if (h > 0) String.format("%d:%02d:%02d", h, m, sec)
-        else String.format("%02d:%02d", m, sec)
+        return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, sec)
+        else String.format(java.util.Locale.US, "%02d:%02d", m, sec)
     }
 
     fun formatActualShort(lang: String, totalSeconds: Int): String {

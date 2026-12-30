@@ -17,7 +17,8 @@ import javax.crypto.spec.SecretKeySpec
  */
 object SecurityHelper {
     const val PBKDF2_ITERATIONS = 100_000
-    const val ENCRYPTED_FORMAT_TAG = "rooznegar-enc-v1"
+    const val LEGACY_ENCRYPTED_FORMAT_TAG = "rooznegar-enc-v1"
+    const val ENCRYPTED_FORMAT_TAG = "rooznegar-enc-v2"
 
     private fun randomBytes(count: Int): ByteArray = ByteArray(count).also { SecureRandom().nextBytes(it) }
 
@@ -43,7 +44,7 @@ object SecurityHelper {
             data.getSetting("app_lock_hash", "").isNotBlank()
 
     fun setAppLock(data: AppData, pinOrPassphrase: String): AppData {
-        require(pinOrPassphrase.length >= 4) { "PIN must be at least 4 characters" }
+        require(pinOrPassphrase.trim().length >= 4) { "PIN must be at least 4 characters" }
         val salt = randomBytes(16)
         val hash = deriveBytes(pinOrPassphrase, salt, PBKDF2_ITERATIONS, 32)
         return data.withSettings(
@@ -78,7 +79,18 @@ object SecurityHelper {
 
     fun isEncryptedEnvelope(raw: String): Boolean {
         val t = raw.trimStart()
-        return t.startsWith("{") && t.contains("\"rooznegar-enc-v1\"") && t.contains("\"ciphertext\"")
+        if (!t.startsWith("{")) return false
+        return try {
+            val map = JSONObject(t)
+            if (!map.optBoolean("encrypted", false)) return false
+            val fmt = map.optString("format", "")
+            if (fmt != ENCRYPTED_FORMAT_TAG && fmt != LEGACY_ENCRYPTED_FORMAT_TAG) return false
+            listOf("salt", "iv", "mac", "ciphertext").all { k ->
+                map.has(k) && !map.isNull(k) && map.optString(k, "").isNotBlank()
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun encryptBackupPayload(plainJson: String, passphrase: String): String {
@@ -93,7 +105,7 @@ object SecurityHelper {
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), IvParameterSpec(iv))
         val cipherBytes = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
 
-        val mac = computeHmac(macKey, salt, iv, cipherBytes)
+        val mac = computeHmacV2(macKey, ENCRYPTED_FORMAT_TAG, PBKDF2_ITERATIONS, salt, iv, cipherBytes)
         return JSONObject().apply {
             put("encrypted", true)
             put("format", ENCRYPTED_FORMAT_TAG)
@@ -107,17 +119,36 @@ object SecurityHelper {
 
     fun decryptBackupPayload(envelopeJson: String, passphrase: String): String {
         val map = JSONObject(envelopeJson)
-        val iter = map.optInt("iterations", PBKDF2_ITERATIONS).coerceIn(1000, 1_000_000)
+        val format = map.optString("format", "")
+        if (format != ENCRYPTED_FORMAT_TAG && format != LEGACY_ENCRYPTED_FORMAT_TAG) {
+            throw IllegalArgumentException("Unsupported encrypted backup format")
+        }
+        val rawIter = if (map.has("iterations") && !map.isNull("iterations")) map.get("iterations") else throw IllegalArgumentException("Missing iterations")
+        val iter = when (rawIter) {
+            is Int -> rawIter
+            is Long -> if (rawIter in Int.MIN_VALUE..Int.MAX_VALUE) rawIter.toInt() else throw IllegalArgumentException("Invalid PBKDF2 iterations")
+            else -> throw IllegalArgumentException("Invalid PBKDF2 iterations")
+        }
+        if (iter !in 1000..1_000_000) {
+            throw IllegalArgumentException("Invalid PBKDF2 iterations")
+        }
         val salt = b64Decode(map.getString("salt"))
         val iv = b64Decode(map.getString("iv"))
         val expectedMac = b64Decode(map.getString("mac"))
         val cipherBytes = b64Decode(map.getString("ciphertext"))
+        if (salt.size < 16 || iv.size != 16 || expectedMac.size != 32 || cipherBytes.isEmpty() || cipherBytes.size % 16 != 0) {
+            throw IllegalArgumentException("Invalid encrypted backup parameters")
+        }
 
         val keyMat = deriveBytes(passphrase, salt, iter, 64)
         val encKey = keyMat.copyOfRange(0, 32)
         val macKey = keyMat.copyOfRange(32, 64)
 
-        val actualMac = computeHmac(macKey, salt, iv, cipherBytes)
+        val actualMac = if (format == ENCRYPTED_FORMAT_TAG) {
+            computeHmacV2(macKey, format, iter, salt, iv, cipherBytes)
+        } else {
+            computeHmacV1(macKey, salt, iv, cipherBytes)
+        }
         if (!fixedTimeEquals(expectedMac, actualMac)) {
             throw IllegalArgumentException("Wrong passphrase or corrupted backup")
         }
@@ -127,11 +158,41 @@ object SecurityHelper {
         return String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
     }
 
-    private fun computeHmac(macKey: ByteArray, salt: ByteArray, iv: ByteArray, cipher: ByteArray): ByteArray {
+    private fun computeHmacV1(macKey: ByteArray, salt: ByteArray, iv: ByteArray, cipher: ByteArray): ByteArray {
         val hmac = Mac.getInstance("HmacSHA256")
         hmac.init(SecretKeySpec(macKey, "HmacSHA256"))
         hmac.update(salt)
         hmac.update(iv)
         return hmac.doFinal(cipher)
+    }
+
+    private fun computeHmacV2(
+        macKey: ByteArray,
+        format: String,
+        iterations: Int,
+        salt: ByteArray,
+        iv: ByteArray,
+        cipher: ByteArray
+    ): ByteArray {
+        val hmac = Mac.getInstance("HmacSHA256")
+        hmac.init(SecretKeySpec(macKey, "HmacSHA256"))
+        updateFramed(hmac, format.toByteArray(Charsets.UTF_8))
+        updateFramed(hmac, iterations.toString().toByteArray(Charsets.US_ASCII))
+        updateFramed(hmac, salt)
+        updateFramed(hmac, iv)
+        return hmac.doFinal(cipher)
+    }
+
+    private fun updateFramed(hmac: Mac, part: ByteArray) {
+        val n = part.size
+        hmac.update(
+            byteArrayOf(
+                ((n ushr 24) and 0xFF).toByte(),
+                ((n ushr 16) and 0xFF).toByte(),
+                ((n ushr 8) and 0xFF).toByte(),
+                (n and 0xFF).toByte()
+            )
+        )
+        if (n > 0) hmac.update(part)
     }
 }

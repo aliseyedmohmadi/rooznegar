@@ -19,10 +19,16 @@ class RooznegarWidgetService : RemoteViewsService() {
 }
 
 class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
-    private var items: List<TaskItem> = emptyList()
-    private var lang: String = "fa"
-    private var isDark: Boolean = false
-    private var dataSnapshot: AppData = AppData()
+    private data class WidgetSnapshot(
+        val items: List<TaskItem> = emptyList(),
+        val lang: String = "fa",
+        val isDark: Boolean = false,
+        val data: AppData = AppData(),
+        val today: String = Jalali.todayIso()
+    )
+
+    @Volatile
+    private var snapshot = WidgetSnapshot()
 
     override fun onCreate() {
         loadItems()
@@ -33,27 +39,37 @@ class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.
     }
 
     private fun loadItems() {
-        dataSnapshot = Storage.load(context)
-        lang = dataSnapshot.getSetting("language", "fa")
-        val themeId = dataSnapshot.getSetting("theme", "paper")
-        val wgMode = dataSnapshot.getSetting("widget_theme_mode", "match")
-        isDark = when (wgMode) {
+        val loaded = Storage.load(context)
+        val lang = loaded.getSetting("language", "fa")
+        val themeId = loaded.getSetting("theme", "paper")
+        val wgMode = loaded.getSetting("widget_theme_mode", "match")
+        val isDark = when (wgMode) {
             "dark" -> true
             "light" -> false
             else -> themeId == "dark"
         }
-        val filter = dataSnapshot.getSetting("widget_filter", "today_overdue")
-        items = filterTasks(dataSnapshot, filter, Jalali.todayIso())
+        val filter = loaded.getSetting("widget_filter", "today_overdue")
+        val today = Jalali.todayIso()
+        snapshot = WidgetSnapshot(
+            items = filterTasks(loaded, filter, today),
+            lang = lang,
+            isDark = isDark,
+            data = loaded,
+            today = today
+        )
     }
 
     override fun onDestroy() {}
-    override fun getCount(): Int = items.size
+    override fun getCount(): Int = snapshot.items.size
 
     override fun getViewAt(position: Int): RemoteViews {
-        val task = items.getOrNull(position) ?: return RemoteViews(context.packageName, R.layout.widget_task_item)
+        val snap = snapshot
+        val task = snap.items.getOrNull(position) ?: return RemoteViews(context.packageName, R.layout.widget_task_item)
         val rv = RemoteViews(context.packageName, R.layout.widget_task_item)
 
-        val today = Jalali.todayIso()
+        val today = snap.today
+        val isDark = snap.isDark
+        val lang = snap.lang
         val isOverdue = !task.isDone && task.date < today
         val titleColor = when {
             task.isDone -> if (isDark) Color.parseColor("#7E8DA4") else Color.parseColor("#9C8E7A")
@@ -90,11 +106,11 @@ class RooznegarWidgetFactory(private val context: Context) : RemoteViewsService.
         if (task.type == "hourly" && !task.startTime.isNullOrBlank()) {
             val start = task.startTime.orEmpty()
             val end = task.endTime.orEmpty()
-            val range = if (end.isNotBlank()) "$start–$end" else start
+            val range = if (end.isNotBlank()) "\u200E$start–$end\u200E" else "\u200E$start\u200E"
             metaParts.add(Loc.digits(lang, range))
         }
         task.categoryId?.let { cid ->
-            dataSnapshot.categories.firstOrNull { it.id == cid }?.let { metaParts.add("#${it.name}") }
+            snap.data.categories.firstOrNull { it.id == cid }?.let { metaParts.add("#${it.name}") }
         }
         rv.setTextViewText(R.id.widget_item_meta, metaParts.joinToString(" • "))
         rv.setTextColor(R.id.widget_item_meta, metaColor)

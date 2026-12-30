@@ -13,7 +13,7 @@ import ir.rooznegar.planner.R
 
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val title = intent.getStringExtra(EXTRA_TITLE) ?: "روزنگار"
+        val title = intent.getStringExtra(EXTRA_TITLE) ?: context.getString(R.string.app_name)
         val body = intent.getStringExtra(EXTRA_BODY) ?: ""
         val notifId = intent.getIntExtra(EXTRA_NOTIF_ID, 1001)
 
@@ -29,7 +29,7 @@ class ReminderReceiver : BroadcastReceiver() {
         )
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_rooznegar)
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -37,7 +37,11 @@ class ReminderReceiver : BroadcastReceiver() {
             .setContentIntent(pi)
             .build()
 
-        nm.notify(notifId, notif)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !nm.areNotificationsEnabled()) return
+        try {
+            nm.notify(notifId, notif)
+        } catch (_: SecurityException) {
+        }
     }
 
     companion object {

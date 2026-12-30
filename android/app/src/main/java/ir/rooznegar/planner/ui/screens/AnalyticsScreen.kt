@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ir.rooznegar.planner.core.Jalali
@@ -101,7 +102,7 @@ fun AnalyticsScreen(
     }
     val habitPct = if (totalHabitSlots > 0) (totalHabitDone * 100.0 / totalHabitSlots).roundToInt() else 0
     val maxDayTotal = dates.maxOfOrNull { d -> periodTasks.count { it.date == d } }?.coerceAtLeast(1) ?: 1
-    val today = remember { Jalali.todayIso() }
+    val today = Jalali.todayIso()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(palette.bg),
@@ -252,8 +253,10 @@ fun AnalyticsScreen(
                             val lbl = if (dates.size <= 7) {
                                 val w = Jalali.getIranianWeekday(d)
                                 if (isRtl) Jalali.weekdayShort[w] else Jalali.weekdayShortEn[w]
+                            } else if (dates.size <= 14) {
+                                Loc.digits(lang, jd.day)
                             } else {
-                                if (jd.day % 2 == 1 || dates.size <= 14) Loc.digits(lang, jd.day) else ""
+                                if (jd.day == 1 || (jd.day % 5 == 0 && jd.day != dates.size - 1) || d == dates.last()) Loc.digits(lang, jd.day) else ""
                             }
 
                             Column(
@@ -296,6 +299,8 @@ fun AnalyticsScreen(
                                     color = if (d == today) palette.accent else palette.textMuted,
                                     fontWeight = if (d == today) FontWeight.Bold else FontWeight.Normal,
                                     textAlign = TextAlign.Center,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Visible,
                                     maxLines = 1
                                 )
                             }

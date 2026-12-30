@@ -32,6 +32,8 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -83,6 +86,7 @@ fun DailyScreen(
     focusRunning: Boolean,
     focusDisplaySeconds: Int,
     onChangeDate: (String) -> Unit,
+    onSyncNow: () -> Unit,
     onOpenCalendar: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenTemplates: () -> Unit,
@@ -91,6 +95,7 @@ fun DailyScreen(
     onAddTask: (type: String) -> Unit,
     onEditTask: (TaskItem) -> Unit,
     onToggleTask: (TaskItem) -> Unit,
+    onMoveTaskOrder: (TaskItem, delta: Int) -> Unit,
     onMoveToTomorrow: (TaskItem) -> Unit,
     onStartFocus: (TaskItem) -> Unit,
     onChangeFocusMode: (String) -> Unit,
@@ -100,7 +105,7 @@ fun DailyScreen(
 ) {
     val palette = LocalRoozPalette.current
     val isRtl = Loc.isRtl(lang)
-    val today = remember { Jalali.todayIso() }
+    val today = Jalali.todayIso()
     val tomorrow = remember(today) { Jalali.addDaysIso(today, 1) }
     val yesterday = remember(today) { Jalali.addDaysIso(today, -1) }
 
@@ -111,17 +116,13 @@ fun DailyScreen(
         dayTasks.filter { it.type == "hourly" }.sortedBy { it.startTime ?: "99:99" }
     }
     val freeTasks = remember(dayTasks) {
-        dayTasks.filter { it.type != "hourly" }.sortedWith(
-            compareByDescending<TaskItem> { it.isStarred }
-                .thenBy { when (it.priority) { "high" -> 0; "medium" -> 1; else -> 2 } }
-                .thenBy { it.sortOrder }
-        )
+        dayTasks.filter { it.type != "hourly" }.sortedBy { it.sortOrder }
     }
 
     val doneCount = dayTasks.count { it.isDone }
     val totalCount = dayTasks.size
     val progress = if (totalCount == 0) 0f else doneCount.toFloat() / totalCount.toFloat()
-    val pct = (progress * 100).toInt()
+    val pct = kotlin.math.round(progress * 100f).toInt()
 
     val plannedMin = remember(dayTasks) { dayTasks.sumOf { FormatHelper.effectiveMinutes(it) } }
     val actualSec = remember(dayTasks) { dayTasks.sumOf { it.actualSeconds } }
@@ -134,9 +135,10 @@ fun DailyScreen(
     var reportDraft by remember(selectedDate) {
         mutableStateOf(data.dailyReports[selectedDate]?.content ?: "")
     }
+    var reportDirty by remember(selectedDate) { mutableStateOf(false) }
     LaunchedEffect(data.dailyReports[selectedDate]?.content, selectedDate) {
         val saved = data.dailyReports[selectedDate]?.content ?: ""
-        if (saved != reportDraft && reportDraft.isBlank()) reportDraft = saved
+        if (!reportDirty && saved != reportDraft) reportDraft = saved
     }
 
     LazyColumn(
@@ -165,7 +167,8 @@ fun DailyScreen(
                             color = palette.textMuted
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        TopIconBtn(Icons.Rounded.Sync, Loc.t(lang, "بروزرسانی از سرور", "Sync Now"), palette.accent, onSyncNow)
                         TopIconBtn(Icons.Rounded.Search, Loc.t(lang, "جستجو", "Search"), palette.textSecondary, onOpenSearch)
                         TopIconBtn(Icons.Rounded.BookmarkBorder, Loc.t(lang, "قالب‌ها", "Templates"), palette.textSecondary, onOpenTemplates)
                         TopIconBtn(Icons.Rounded.FileUpload, Loc.t(lang, "خروجی / چاپ", "Export"), palette.textSecondary, onOpenExport)
@@ -435,12 +438,17 @@ fun DailyScreen(
             item { EmptyHintCard(Loc.t(lang, "هنوز کاری اضافه نکرده‌ای", "No tasks yet — tap + to add one")) }
         } else {
             items(freeTasks, key = { it.id }) { task ->
+                val idx = freeTasks.indexOf(task)
                 TaskCardRow(
                     lang = lang,
                     task = task,
                     category = task.categoryId?.let { catMap[it] },
                     goal = task.goalId?.let { goalMap[it] },
                     isFocused = focusedTaskId == task.id,
+                    canMoveUp = idx > 0,
+                    canMoveDown = idx < freeTasks.lastIndex,
+                    onMoveUp = { onMoveTaskOrder(task, -1) },
+                    onMoveDown = { onMoveTaskOrder(task, 1) },
                     onToggle = { onToggleTask(task) },
                     onEdit = { onEditTask(task) },
                     onFocus = { onStartFocus(task) },
@@ -464,13 +472,13 @@ fun DailyScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(Loc.t(lang, "گزارش آزاد پایان روز", "Daily Reflection"), style = MaterialTheme.typography.titleMedium, color = palette.reportAccent)
-                        TextButton(onClick = { onSaveReport(reportDraft) }) {
+                        TextButton(onClick = { onSaveReport(reportDraft); reportDirty = false }) {
                             Text(Loc.t(lang, "ذخیره", "Save"), color = palette.accent, fontWeight = FontWeight.Bold)
                         }
                     }
                     OutlinedTextField(
                         value = reportDraft,
-                        onValueChange = { reportDraft = it },
+                        onValueChange = { reportDraft = it; reportDirty = true },
                         placeholder = { Text(Loc.t(lang, "امروز چطور گذشت؟ نکته مهم یا درس امروز را بنویس…", "How did today go? Write a quick reflection…")) },
                         minLines = 3,
                         maxLines = 8,
@@ -491,12 +499,12 @@ private fun TopIconBtn(icon: androidx.compose.ui.graphics.vector.ImageVector, de
     IconButton(
         onClick = onClick,
         modifier = Modifier
-            .size(38.dp)
-            .clip(RoundedCornerShape(11.dp))
+            .size(34.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(palette.surface)
-            .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
     ) {
-        Icon(icon, contentDescription = desc, tint = tint, modifier = Modifier.size(19.dp))
+        Icon(icon, contentDescription = desc, tint = tint, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -547,6 +555,10 @@ private fun TaskCardRow(
     category: CategoryItem?,
     goal: GoalItem?,
     isFocused: Boolean,
+    canMoveUp: Boolean = false,
+    canMoveDown: Boolean = false,
+    onMoveUp: (() -> Unit)? = null,
+    onMoveDown: (() -> Unit)? = null,
     onToggle: () -> Unit,
     onEdit: () -> Unit,
     onFocus: () -> Unit,
@@ -610,7 +622,7 @@ private fun TaskCardRow(
                             Spacer(Modifier.width(2.dp))
                             val start = task.startTime.orEmpty()
                             val end = task.endTime.orEmpty()
-                            val range = if (end.isNotBlank()) "$start–$end" else start
+                            val range = if (end.isNotBlank()) "\u200E$start–$end\u200E" else "\u200E$start\u200E"
                             Text(Loc.digits(lang, range), style = MaterialTheme.typography.labelSmall, color = palette.hourlyAccent)
                         }
                     }
@@ -648,6 +660,20 @@ private fun TaskCardRow(
                 }
                 if (task.resultNote.isNotBlank()) {
                     Text(task.resultNote, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onMoveUp != null || onMoveDown != null) {
+                Column(verticalArrangement = Arrangement.Center) {
+                    if (canMoveUp && onMoveUp != null) {
+                        IconButton(onClick = onMoveUp, modifier = Modifier.size(22.dp)) {
+                            Icon(Icons.Rounded.KeyboardArrowUp, null, tint = palette.textMuted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    if (canMoveDown && onMoveDown != null) {
+                        IconButton(onClick = onMoveDown, modifier = Modifier.size(22.dp)) {
+                            Icon(Icons.Rounded.KeyboardArrowDown, null, tint = palette.textMuted, modifier = Modifier.size(16.dp))
+                        }
+                    }
                 }
             }
             if (!task.isDone) {

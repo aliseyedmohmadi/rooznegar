@@ -46,6 +46,9 @@ object Jalali {
     private data class JalCalResult(val leap: Int, val gy: Int, val march: Int)
 
     private fun jalCal(jy: Int): JalCalResult {
+        if (jy < -61 || jy >= 3178) {
+            throw IllegalArgumentException("Jalali year out of supported range: $jy")
+        }
         val bl = breaks.size
         val gy = jy + 621
         var leapJ = -14
@@ -131,16 +134,23 @@ object Jalali {
     }
 
     fun parseIso(iso: String): Calendar {
-        val cal = Calendar.getInstance()
+        val fallback = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 12)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        if (!isValidIsoDate(iso)) return fallback
         return try {
             val parts = iso.split("-")
-            if (parts.size == 3) {
-                cal.set(parts[0].toInt(), parts[1].toInt() - 1, parts[2].toInt(), 0, 0, 0)
-                cal.set(Calendar.MILLISECOND, 0)
-            }
+            val cal = Calendar.getInstance()
+            cal.isLenient = false
+            cal.set(parts[0].toInt(), parts[1].toInt() - 1, parts[2].toInt(), 12, 0, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            cal.timeInMillis // force strict validation
             cal
         } catch (_: Exception) {
-            Calendar.getInstance()
+            fallback
         }
     }
 
@@ -152,7 +162,21 @@ object Jalali {
     }
 
     fun isValidIsoDate(iso: String): Boolean {
-        return Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(iso)
+        if (!Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(iso)) return false
+        val parts = iso.split("-")
+        val y = parts[0].toIntOrNull() ?: return false
+        val m = parts[1].toIntOrNull() ?: return false
+        val d = parts[2].toIntOrNull() ?: return false
+        if (y !in 600..3700 || m !in 1..12 || d !in 1..31) return false
+        return try {
+            val cal = Calendar.getInstance()
+            cal.isLenient = false
+            cal.set(y, m - 1, d, 12, 0, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            cal.get(Calendar.YEAR) == y && cal.get(Calendar.MONTH) == m - 1 && cal.get(Calendar.DAY_OF_MONTH) == d
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun addDaysIso(iso: String, days: Int): String {

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,6 +28,10 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -36,11 +41,14 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.core.content.ContextCompat
 import ir.rooznegar.planner.core.Jalali
 import ir.rooznegar.planner.core.Loc
@@ -65,9 +73,13 @@ import ir.rooznegar.planner.notifications.ReminderScheduler
 import ir.rooznegar.planner.ui.components.AppLockScreen
 import ir.rooznegar.planner.ui.components.DayTemplatesDialog
 import ir.rooznegar.planner.ui.components.ExportDialog
+import ir.rooznegar.planner.ui.components.FullDayTemplateEditorDialog
 import ir.rooznegar.planner.ui.components.GlobalSearchDialog
+import ir.rooznegar.planner.ui.components.InboxEditorDialog
 import ir.rooznegar.planner.ui.components.JalaliCalendarDialog
 import ir.rooznegar.planner.ui.components.PassphraseDialog
+import ir.rooznegar.planner.ui.components.RecurrenceEditorDialog
+import ir.rooznegar.planner.ui.components.RecurringDeleteChoiceDialog
 import ir.rooznegar.planner.ui.components.SearchResult
 import ir.rooznegar.planner.ui.components.TaskEditorDialog
 import ir.rooznegar.planner.ui.components.YesterdayReviewDialog
@@ -79,8 +91,41 @@ import ir.rooznegar.planner.ui.screens.SettingsScreen
 import ir.rooznegar.planner.ui.theme.RooznegarTheme
 import ir.rooznegar.planner.ui.theme.paletteById
 import ir.rooznegar.planner.widget.RooznegarWidgetProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+class RooznegarViewModel : ViewModel() {
+    var initialized: Boolean = false
+    val dataState = mutableStateOf(AppData())
+    val isLockedState = mutableStateOf(false)
+    val activeTabState = mutableStateOf("daily")
+    val todayIsoState = mutableStateOf(Jalali.todayIso())
+    val selectedDateState = mutableStateOf(Jalali.todayIso())
+
+    val focusedTaskIdState = mutableStateOf<String?>(null)
+    val focusModeState = mutableStateOf("stopwatch")
+    val focusRunningState = mutableStateOf(false)
+    val focusElapsedState = mutableIntStateOf(0)
+    val focusRemainingState = mutableIntStateOf(25 * 60)
+    var focusAnchorRealtimeMs: Long = 0L
+    var focusAnchorElapsed: Int = 0
+    var focusAnchorRemaining: Int = 0
+
+    val pendingEncryptExportState = mutableStateOf<String?>(null)
+    val pendingEncryptedImportRawState = mutableStateOf<String?>(null)
+    val pendingExportPayloadState = mutableStateOf<Pair<String, String>?>(null)
+
+    val lastSyncedStampState = mutableStateOf("")
+    val lastCloudEtagState = mutableStateOf<String?>(null)
+    val lastResumePullMsState = mutableLongStateOf(0L)
+    var suppressNextLockOnStop: Boolean = false
+    val syncMutex = Mutex()
+    val persistMutex = Mutex()
+}
 
 class MainActivity : ComponentActivity() {
     private var widgetNewTaskSignal = mutableStateOf(false)
@@ -108,27 +153,45 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         consumeWidgetIntent(intent)
 
-        var loaded = Storage.load(applicationContext)
-        val today = Jalali.todayIso()
-        val now = Storage.nowIso()
-        loaded = PeriodHelper.ensureRecurringTasksForDate(loaded, today, now)
-        loaded = PeriodHelper.ensureRecurringTasksForDate(loaded, Jalali.addDaysIso(today, 1), now)
-        val (backedUpData, _) = Storage.runAutoBackup(applicationContext, loaded, forceNow = false)
-        loaded = backedUpData
-        Storage.save(applicationContext, loaded)
-        ReminderScheduler.rescheduleAll(applicationContext, loaded)
+        val vm = ViewModelProvider(this)[RooznegarViewModel::class.java]
+        if (!vm.initialized) {
+            var loaded = Storage.load(applicationContext)
+            val beforeRecCount = loaded.tasks.size
+            val today = Jalali.todayIso()
+            val now = Storage.nowIso()
+            loaded = PeriodHelper.ensureRecurringTasksForDate(loaded, today, now)
+            loaded = PeriodHelper.ensureRecurringTasksForDate(loaded, Jalali.addDaysIso(today, 1), now)
+            val recAdded = loaded.tasks.size != beforeRecCount
+            val (backedUpData, _) = Storage.runAutoBackup(applicationContext, loaded, forceNow = false)
+            loaded = backedUpData
+            // Only write planner.json on startup when recurring rules actually added tasks (never bump updatedAt needlessly)
+            if (recAdded) {
+                Storage.save(applicationContext, loaded, preserveUpdatedAt = true)
+            }
+            ReminderScheduler.rescheduleAll(applicationContext, loaded)
+
+            vm.dataState.value = loaded
+            vm.isLockedState.value = SecurityHelper.isAppLockEnabled(loaded)
+            vm.todayIsoState.value = today
+            vm.selectedDateState.value = today
+            vm.lastSyncedStampState.value = loaded.updatedAt
+            vm.focusRemainingState.intValue = loaded.getIntSetting("pomodoro_focus_minutes", 25, 5, 120) * 60
+            vm.initialized = true
+        }
 
         setContent {
             val ctx = LocalContext.current
+            val appCtx = ctx.applicationContext
             val scope = rememberCoroutineScope()
-            var data by remember { mutableStateOf(loaded) }
+            var data by vm.dataState
             val lang = data.getSetting("language", "fa")
             val themeId = data.getSetting("theme", "paper")
             val palette = paletteById(themeId)
 
-            var isLocked by remember { mutableStateOf(SecurityHelper.isAppLockEnabled(loaded)) }
-            var activeTab by remember { mutableStateOf("daily") }
-            var selectedDate by remember { mutableStateOf(today) }
+            var isLocked by vm.isLockedState
+            var activeTab by vm.activeTabState
+            var todayIso by vm.todayIsoState
+            var selectedDate by vm.selectedDateState
 
             var showCalendar by remember { mutableStateOf(false) }
             var showSearch by remember { mutableStateOf(false) }
@@ -137,36 +200,173 @@ class MainActivity : ComponentActivity() {
             var yesterdayReview by remember { mutableStateOf<Pair<List<TaskItem>, String>?>(null) }
 
             var showSetPinDialog by remember { mutableStateOf(false) }
-            var pendingEncryptExport by remember { mutableStateOf<String?>(null) }
-            var pendingEncryptedImportRaw by remember { mutableStateOf<String?>(null) }
-            var pendingExportPayload by remember { mutableStateOf<Pair<String, String>?>(null) } // content, mime
+            var pendingPinVerifyAction by remember { mutableStateOf<String?>(null) } // "change" | "clear"
+            var pendingEncryptExport by vm.pendingEncryptExportState
+            var pendingEncryptedImportRaw by vm.pendingEncryptedImportRawState
+            var pendingExportPayload by vm.pendingExportPayloadState // content, mime
 
             var editingTask by remember { mutableStateOf<TaskItem?>(null) }
             var creatingTaskType by remember { mutableStateOf<String?>(null) }
-            var autoBackupCount by remember { mutableIntStateOf(Storage.listAutoBackups(ctx).size) }
+            var editingInbox by remember { mutableStateOf<InboxItem?>(null) }
+            var editingRecurrence by remember { mutableStateOf<RecurrenceRule?>(null) }
+            var pendingRecurringDelete by remember { mutableStateOf<TaskItem?>(null) }
+            var editingTemplate by remember { mutableStateOf<DayTemplate?>(null) }
+            var creatingEmptyTemplate by remember { mutableStateOf(false) }
+            var autoBackupFiles by remember { mutableStateOf(emptyList<java.io.File>()) }
+            var autoBackupCount by remember { mutableIntStateOf(0) }
+            LaunchedEffect(Unit) {
+                val files = withContext(Dispatchers.IO) { Storage.listAutoBackups(appCtx) }
+                autoBackupFiles = files
+                autoBackupCount = files.size
+            }
+            val snackbarHostState = remember { SnackbarHostState() }
+            val latestData by rememberUpdatedState(data)
 
-            // Focus / Pomodoro timer state
-            var focusedTaskId by remember { mutableStateOf<String?>(null) }
-            var focusMode by remember { mutableStateOf("stopwatch") } // stopwatch | pomodoro | short_break | long_break
-            var focusRunning by remember { mutableStateOf(false) }
-            var focusElapsed by remember { mutableIntStateOf(0) }
-            var focusRemaining by remember { mutableIntStateOf(data.getIntSetting("pomodoro_focus_minutes", 25, 5, 120) * 60) }
+            // Focus / Pomodoro timer state (backed by ViewModel + monotonic clock anchor)
+            var focusedTaskId by vm.focusedTaskIdState
+            var focusMode by vm.focusModeState // stopwatch | pomodoro | short_break | long_break
+            var focusRunning by vm.focusRunningState
+            var focusElapsed by vm.focusElapsedState
+            var focusRemaining by vm.focusRemainingState
 
             fun toast(msg: String) {
                 Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
             }
 
-            var lastSyncedStamp by remember { mutableStateOf(loaded.updatedAt) }
-            var lastResumePullMs by remember { mutableLongStateOf(0L) }
+            var lastSyncedStamp by vm.lastSyncedStampState
+            var lastCloudEtag by vm.lastCloudEtagState
+            var lastResumePullMs by vm.lastResumePullMsState
+            val syncMutex = vm.syncMutex
+            val persistMutex = vm.persistMutex
             val lifecycleOwner = this@MainActivity
 
             fun updateData(next: AppData, preserveUpdatedAt: Boolean = false) {
                 val stamped = if (preserveUpdatedAt) next else next.copy(updatedAt = Storage.nowIso())
                 if (preserveUpdatedAt) lastSyncedStamp = stamped.updatedAt
                 data = stamped
-                Storage.save(ctx, stamped, preserveUpdatedAt = true)
-                RooznegarWidgetProvider.refreshAll(ctx)
-                ReminderScheduler.rescheduleAll(ctx, stamped)
+                scope.launch(Dispatchers.IO) {
+                    persistMutex.withLock {
+                        Storage.save(appCtx, stamped, preserveUpdatedAt = true)
+                        RooznegarWidgetProvider.refreshAll(appCtx)
+                        ReminderScheduler.rescheduleAll(appCtx, stamped)
+                    }
+                }
+            }
+
+            suspend fun saveSynced(nextData: AppData) {
+                withContext(Dispatchers.IO) {
+                    persistMutex.withLock {
+                        Storage.save(appCtx, nextData, preserveUpdatedAt = true)
+                    }
+                }
+            }
+
+            fun stopTimerIfTaskGone(nextData: AppData) {
+                val fid = focusedTaskId ?: return
+                val t = nextData.tasks.firstOrNull { it.id == fid }
+                if (t == null || t.isDone) {
+                    focusRunning = false
+                    focusedTaskId = null
+                    focusElapsed = 0
+                    vm.focusAnchorElapsed = 0
+                    focusRemaining = configuredDurationForMode(focusMode, nextData)
+                    vm.focusAnchorRemaining = focusRemaining
+                }
+            }
+
+            fun configuredDurationForMode(mode: String, src: AppData = latestData): Int = when (mode) {
+                "short_break" -> src.getIntSetting("pomodoro_short_break_minutes", 5, 1, 30) * 60
+                "long_break" -> src.getIntSetting("pomodoro_long_break_minutes", 15, 5, 60) * 60
+                else -> src.getIntSetting("pomodoro_focus_minutes", 25, 5, 120) * 60
+            }
+
+            fun anchorFocusClock() {
+                vm.focusAnchorRealtimeMs = SystemClock.elapsedRealtime()
+                vm.focusAnchorElapsed = focusElapsed
+                vm.focusAnchorRemaining = focusRemaining
+            }
+
+            fun flushFocusElapsed(stopTimer: Boolean = false, clearTask: Boolean = false) {
+                val fid = focusedTaskId
+                val sec = focusElapsed
+                val isCountedMode = focusMode == "stopwatch" || focusMode == "pomodoro"
+                if (fid != null && sec > 0 && isCountedMode) {
+                    val cur = latestData
+                    updateData(cur.copy(tasks = cur.tasks.map {
+                        if (it.id == fid) it.copy(actualSeconds = it.actualSeconds + sec, updatedAt = Storage.nowIso()) else it
+                    }))
+                    focusElapsed = 0
+                    vm.focusAnchorElapsed = 0
+                }
+                if (stopTimer) focusRunning = false
+                if (clearTask) {
+                    focusedTaskId = null
+                    focusElapsed = 0
+                    vm.focusAnchorElapsed = 0
+                    focusRemaining = configuredDurationForMode(focusMode)
+                    vm.focusAnchorRemaining = focusRemaining
+                }
+            }
+
+            fun showDeltaUndo(message: String, undoTransform: (AppData) -> AppData) {
+                scope.launch {
+                    val res = snackbarHostState.showSnackbar(
+                        message = message,
+                        actionLabel = Loc.t(lang, "برگردان", "Undo"),
+                        duration = SnackbarDuration.Short
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        updateData(undoTransform(latestData))
+                    }
+                }
+            }
+
+            fun cleanDeleteCategory(src: AppData, cid: String): AppData = src.copy(
+                categories = src.categories.filterNot { it.id == cid },
+                tasks = src.tasks.map { if (it.categoryId == cid) it.copy(categoryId = null) else it },
+                inboxItems = src.inboxItems.map { if (it.categoryId == cid) it.copy(categoryId = null) else it },
+                recurrenceRules = src.recurrenceRules.map { if (it.categoryId == cid) it.copy(categoryId = null) else it },
+                dayTemplates = src.dayTemplates.map { tpl ->
+                    tpl.copy(items = tpl.items.map { if (it.categoryId == cid) it.copy(categoryId = null) else it })
+                }
+            )
+
+            fun runSyncNow() {
+                val url = latestData.getSetting("cloud_sync_url", "")
+                val tok = latestData.getSetting("cloud_sync_token", "")
+                if (url.isBlank() || tok.isBlank()) {
+                    toast(Loc.t(lang, "ابتدا در تنظیمات آدرس سرور و SYNC_TOKEN را وارد کن", "Set Server URL & SYNC_TOKEN in Settings first"))
+                    return
+                }
+                toast(Loc.t(lang, "در حال بروزرسانی…", "Syncing…"))
+                scope.launch {
+                    syncMutex.withLock {
+                        val cur = latestData
+                        val res = CloudSync.smartSync(cur, url, tok)
+                        if (res.ok && res.direction == "pulled" && res.data != null) {
+                            lastCloudEtag = res.etag
+                            if (latestData.updatedAt == cur.updatedAt) {
+                                stopTimerIfTaskGone(res.data)
+                                updateData(res.data, preserveUpdatedAt = true)
+                                toast(Loc.t(lang, "بروزرسانی شد (نسخه جدیدتر دریافت شد)", "Synced — newer version pulled"))
+                            }
+                        } else if (res.ok && res.direction == "pushed" && res.data != null) {
+                            lastCloudEtag = res.etag
+                            if (latestData.updatedAt == cur.updatedAt) {
+                                lastSyncedStamp = res.data.updatedAt
+                                data = res.data
+                                saveSynced(res.data)
+                            }
+                            toast(Loc.t(lang, "بروزرسانی شد (تغییرات ارسال شد)", "Synced — changes pushed"))
+                        } else if (res.ok) {
+                            lastCloudEtag = res.etag
+                            lastSyncedStamp = cur.updatedAt
+                            toast(Loc.t(lang, "همه‌چیز به‌روز است ✓", "Already up to date ✓"))
+                        } else {
+                            toast(Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message)
+                        }
+                    }
+                }
             }
 
             // Server-First: instant debounced push (800ms after any local change)
@@ -178,27 +378,93 @@ class MainActivity : ComponentActivity() {
                     data.updatedAt.isNotBlank() && data.updatedAt != lastSyncedStamp
                 ) {
                     delay(800L)
-                    val res = CloudSync.push(data, syncUrlSetting, syncTokSetting)
-                    if (res.ok && res.data != null) {
-                        lastSyncedStamp = res.data.updatedAt
-                        Storage.save(ctx, res.data, preserveUpdatedAt = true)
+                    syncMutex.withLock {
+                        val cur = latestData
+                        if (cur.updatedAt.isBlank() || cur.updatedAt == lastSyncedStamp) return@withLock
+                        val res = CloudSync.push(cur, syncUrlSetting, syncTokSetting, lastCloudEtag)
+                        if (res.ok && res.data != null) {
+                            lastCloudEtag = res.etag
+                            if (latestData.updatedAt == cur.updatedAt) {
+                                lastSyncedStamp = res.data.updatedAt
+                                data = res.data
+                                saveSynced(res.data)
+                            }
+                        } else if (res.direction == "conflict") {
+                            lastCloudEtag = res.etag
+                            val merged = CloudSync.smartSync(latestData, syncUrlSetting, syncTokSetting)
+                            if (merged.ok && latestData.updatedAt == cur.updatedAt) {
+                                lastCloudEtag = merged.etag
+                                if (merged.direction == "pulled" && merged.data != null) {
+                                    stopTimerIfTaskGone(merged.data)
+                                    updateData(merged.data, preserveUpdatedAt = true)
+                                } else if (merged.direction == "pushed" && merged.data != null) {
+                                    lastSyncedStamp = merged.data.updatedAt
+                                    data = merged.data
+                                    saveSynced(merged.data)
+                                } else if (merged.direction == "unchanged") {
+                                    lastSyncedStamp = cur.updatedAt
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // Server-First: pull immediately whenever user returns to app
+            // Server-First: reload widget disk edits, re-lock on stop, pull on resume & handle midnight rollover
             DisposableEffect(lifecycleOwner, syncUrlSetting, syncTokSetting, syncAutoSetting) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME &&
-                        syncAutoSetting && syncUrlSetting.isNotBlank() && syncTokSetting.isNotBlank()
-                    ) {
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastResumePullMs > 10_000L) {
-                            lastResumePullMs = nowMs
-                            scope.launch {
-                                val res = CloudSync.smartSync(data, syncUrlSetting, syncTokSetting)
-                                if (res.ok && res.direction == "pulled" && res.data != null) {
-                                    updateData(res.data, preserveUpdatedAt = true)
+                    if (event == Lifecycle.Event.ON_STOP) {
+                        if (!vm.suppressNextLockOnStop && SecurityHelper.isAppLockEnabled(latestData)) {
+                            isLocked = true
+                        }
+                    } else if (event == Lifecycle.Event.ON_RESUME) {
+                        vm.suppressNextLockOnStop = false
+                        val realToday = Jalali.todayIso()
+                        if (realToday != todayIso) {
+                            val wasOnToday = (selectedDate == todayIso)
+                            todayIso = realToday
+                            if (wasOnToday) selectedDate = realToday
+                            val cur = latestData
+                            val nowIso = Storage.nowIso()
+                            var next = PeriodHelper.ensureRecurringTasksForDate(cur, realToday, nowIso)
+                            next = PeriodHelper.ensureRecurringTasksForDate(next, Jalali.addDaysIso(realToday, 1), nowIso)
+                            if (next.tasks.size != cur.tasks.size) updateData(next, preserveUpdatedAt = true)
+                            else scope.launch(Dispatchers.IO) { RooznegarWidgetProvider.refreshAll(appCtx) }
+                        }
+                        // Reconcile edits written directly to disk by the Home Screen Widget
+                        scope.launch {
+                            val disk = withContext(Dispatchers.IO) {
+                                persistMutex.withLock { Storage.load(appCtx) }
+                            }
+                            val curLocal = latestData
+                            val diskMs = CloudSync.parseIsoUtcMs(disk.updatedAt)
+                            val localMs = CloudSync.parseIsoUtcMs(curLocal.updatedAt)
+                            if (diskMs > localMs) {
+                                stopTimerIfTaskGone(disk)
+                                data = disk
+                                lastSyncedStamp = disk.updatedAt
+                            }
+                            if (syncAutoSetting && syncUrlSetting.isNotBlank() && syncTokSetting.isNotBlank()) {
+                                val nowMs = System.currentTimeMillis()
+                                if (nowMs - lastResumePullMs > 10_000L) {
+                                    lastResumePullMs = nowMs
+                                    syncMutex.withLock {
+                                        val cur = latestData
+                                        val res = CloudSync.smartSync(cur, syncUrlSetting, syncTokSetting)
+                                        if (res.ok && res.direction == "pulled" && res.data != null && latestData.updatedAt == cur.updatedAt) {
+                                            lastCloudEtag = res.etag
+                                            stopTimerIfTaskGone(res.data)
+                                            updateData(res.data, preserveUpdatedAt = true)
+                                        } else if (res.ok && res.direction == "pushed" && res.data != null && latestData.updatedAt == cur.updatedAt) {
+                                            lastCloudEtag = res.etag
+                                            lastSyncedStamp = res.data.updatedAt
+                                            data = res.data
+                                            saveSynced(res.data)
+                                        } else if (res.ok) {
+                                            lastCloudEtag = res.etag
+                                            lastSyncedStamp = cur.updatedAt
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -208,15 +474,28 @@ class MainActivity : ComponentActivity() {
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
 
-            // Auto cloud sync every 1 minute (smart diff — avoids unnecessary KV writes)
+            // Auto cloud sync every 1 minute (uses latestData + Mutex — never stale!)
             LaunchedEffect(syncUrlSetting, syncTokSetting, syncAutoSetting) {
                 if (syncAutoSetting && syncUrlSetting.isNotBlank() && syncTokSetting.isNotBlank()) {
                     while (true) {
-                        val res = CloudSync.smartSync(data, syncUrlSetting, syncTokSetting)
-                        if (res.ok && res.direction == "pulled" && res.data != null) {
-                            updateData(res.data, preserveUpdatedAt = true)
-                        }
                         delay(60_000L)
+                        syncMutex.withLock {
+                            val cur = latestData
+                            val res = CloudSync.smartSync(cur, syncUrlSetting, syncTokSetting)
+                            if (res.ok && res.direction == "pulled" && res.data != null && latestData.updatedAt == cur.updatedAt) {
+                                lastCloudEtag = res.etag
+                                stopTimerIfTaskGone(res.data)
+                                updateData(res.data, preserveUpdatedAt = true)
+                            } else if (res.ok && res.direction == "pushed" && res.data != null && latestData.updatedAt == cur.updatedAt) {
+                                lastCloudEtag = res.etag
+                                lastSyncedStamp = res.data.updatedAt
+                                data = res.data
+                                saveSynced(res.data)
+                            } else if (res.ok) {
+                                lastCloudEtag = res.etag
+                                lastSyncedStamp = cur.updatedAt
+                            }
+                        }
                     }
                 }
             }
@@ -231,10 +510,11 @@ class MainActivity : ComponentActivity() {
             val notifPermLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission()
             ) { }
-            LaunchedEffect(Unit) {
-                if (Build.VERSION.SDK_INT >= 33 &&
+            LaunchedEffect(isLocked) {
+                if (!isLocked && Build.VERSION.SDK_INT >= 33 &&
                     ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 ) {
+                    vm.suppressNextLockOnStop = true
                     notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
@@ -260,74 +540,126 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Timer ticker
+            // Timer ticker (monotonic clock anchor + latestData — immune to stale closures & screen-off drift)
             LaunchedEffect(focusRunning, focusedTaskId, focusMode) {
-                while (focusRunning && focusedTaskId != null) {
-                    delay(1000L)
-                    if (focusMode == "stopwatch") {
-                        focusElapsed += 1
-                    } else {
-                        if (focusRemaining > 0) {
-                            focusRemaining -= 1
-                            if (focusMode == "pomodoro") focusElapsed += 1
-                        }
-                        if (focusRemaining <= 0) {
-                            focusRunning = false
-                            val isBreak = focusMode == "short_break" || focusMode == "long_break"
-                            val msg = if (isBreak) Loc.t(lang, "استراحت تمام شد! آماده شروع تمرکز هستی؟", "Break finished! Ready to focus?")
-                            else Loc.t(lang, "پومودورو تمام شد! زمان روی کار ذخیره شد.", "Pomodoro complete! Time saved.")
-                            if (!isBreak && focusElapsed > 0) {
-                                val fid = focusedTaskId
-                                val sec = focusElapsed
-                                updateData(data.copy(tasks = data.tasks.map {
-                                    if (it.id == fid) it.copy(actualSeconds = it.actualSeconds + sec, updatedAt = Storage.nowIso()) else it
-                                }))
-                                focusElapsed = 0
+                if (focusRunning && focusedTaskId != null) {
+                    if (vm.focusAnchorRealtimeMs <= 0L) anchorFocusClock()
+                    while (focusRunning && focusedTaskId != null) {
+                        val deltaSec = ((SystemClock.elapsedRealtime() - vm.focusAnchorRealtimeMs) / 1000L).toInt().coerceAtLeast(0)
+                        if (focusMode == "stopwatch") {
+                            focusElapsed = vm.focusAnchorElapsed + deltaSec
+                        } else {
+                            val rem = (vm.focusAnchorRemaining - deltaSec).coerceAtLeast(0)
+                            val advanced = (vm.focusAnchorRemaining - rem).coerceAtLeast(0)
+                            focusRemaining = rem
+                            if (focusMode == "pomodoro") {
+                                focusElapsed = vm.focusAnchorElapsed + advanced
                             }
-                            toast(msg)
-                            if (data.getSetting("reminders_enabled", "1") == "1") {
-                                ReminderScheduler.showImmediate(ctx, Loc.t(lang, "روزنگار", "Rooznegar"), msg)
+                            if (rem <= 0) {
+                                focusRunning = false
+                                val isBreak = focusMode == "short_break" || focusMode == "long_break"
+                                val cur = latestData
+                                val msg = if (isBreak) Loc.t(lang, "استراحت تمام شد! آماده شروع تمرکز هستی؟", "Break finished! Ready to focus?")
+                                else Loc.t(lang, "پومودورو تمام شد! زمان روی کار ذخیره شد.", "Pomodoro complete! Time saved.")
+                                if (!isBreak && focusElapsed > 0) {
+                                    val fid = focusedTaskId
+                                    val sec = focusElapsed
+                                    updateData(cur.copy(tasks = cur.tasks.map {
+                                        if (it.id == fid) it.copy(actualSeconds = it.actualSeconds + sec, updatedAt = Storage.nowIso()) else it
+                                    }))
+                                    focusElapsed = 0
+                                    vm.focusAnchorElapsed = 0
+                                }
+                                vm.focusAnchorRealtimeMs = 0L
+                                toast(msg)
+                                if (cur.getSetting("reminders_enabled", "1") == "1") {
+                                    ReminderScheduler.showImmediate(ctx, Loc.t(lang, "روزنگار", "Rooznegar"), msg)
+                                }
+                                break
                             }
                         }
+                        delay(500L)
                     }
+                } else {
+                    vm.focusAnchorRealtimeMs = 0L
                 }
             }
 
-            // Export file launcher
+            // Export file launcher (off main thread)
             val createDocLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.CreateDocument("*/*")
             ) { uri ->
                 val payload = pendingExportPayload
                 pendingExportPayload = null
                 if (uri != null && payload != null) {
-                    try {
-                        ctx.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(payload.first.toByteArray(Charsets.UTF_8))
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            try {
+                                val stream = appCtx.contentResolver.openOutputStream(uri) ?: return@withContext false
+                                stream.use { out ->
+                                    out.write(payload.first.toByteArray(Charsets.UTF_8))
+                                }
+                                true
+                            } catch (_: Exception) {
+                                false
+                            }
                         }
-                        toast(Loc.t(lang, "فایل با موفقیت ذخیره شد", "File exported successfully"))
-                    } catch (_: Exception) {
-                        toast(Loc.t(lang, "خطا در ذخیره‌سازی فایل", "Export failed"))
+                        toast(
+                            if (ok) Loc.t(lang, "فایل با موفقیت ذخیره شد", "File exported successfully")
+                            else Loc.t(lang, "خطا در ذخیره‌سازی فایل", "Export failed")
+                        )
                     }
                 }
             }
 
-            // Import JSON launcher (supports plain & rooznegar-enc-v1)
+            // Import JSON launcher (off main thread + 10 MiB cap + strict schema + safety backup)
             val importLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.OpenDocument()
             ) { uri ->
                 if (uri != null) {
-                    try {
-                        val raw = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-                            ?: return@rememberLauncherForActivityResult
-                        if (SecurityHelper.isEncryptedEnvelope(raw)) {
-                            pendingEncryptedImportRaw = raw
-                        } else {
-                            val imported = Storage.deserialize(raw)
-                            updateData(imported)
-                            toast(Loc.t(lang, "اطلاعات با موفقیت بازیابی شد", "Backup imported"))
+                    scope.launch {
+                        val readRes = withContext(Dispatchers.IO) {
+                            try {
+                                appCtx.contentResolver.openInputStream(uri)?.use { ins ->
+                                    val maxBytes = 10 * 1024 * 1024
+                                    val bos = java.io.ByteArrayOutputStream()
+                                    val buf = ByteArray(8192)
+                                    var total = 0
+                                    while (true) {
+                                        val n = ins.read(buf)
+                                        if (n <= 0) break
+                                        total += n
+                                        if (total > maxBytes) throw IllegalArgumentException("File too large")
+                                        bos.write(buf, 0, n)
+                                    }
+                                    bos.toByteArray().toString(Charsets.UTF_8)
+                                }
+                            } catch (_: Exception) {
+                                null
+                            }
                         }
-                    } catch (_: Exception) {
-                        toast(Loc.t(lang, "فایل پشتیبان معتبر نیست", "Invalid backup file"))
+                        if (readRes == null) {
+                            toast(Loc.t(lang, "فایل پشتیبان معتبر نیست یا بیش از حد بزرگ است", "Invalid or oversized backup file"))
+                            return@launch
+                        }
+                        if (SecurityHelper.isEncryptedEnvelope(readRes)) {
+                            pendingEncryptedImportRaw = readRes
+                        } else {
+                            val imported = withContext(Dispatchers.Default) {
+                                try {
+                                    Storage.preserveLocalOnlySettings(latestData, Storage.deserialize(readRes, strictSchema = true))
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            }
+                            if (imported == null) {
+                                toast(Loc.t(lang, "فایل پشتیبان معتبر نیست", "Invalid backup file"))
+                            } else {
+                                withContext(Dispatchers.IO) { Storage.createSafetyBackup(appCtx, "pre-import") }
+                                updateData(imported)
+                                toast(Loc.t(lang, "اطلاعات با موفقیت بازیابی شد", "Backup imported"))
+                            }
+                        }
                     }
                 }
             }
@@ -336,15 +668,20 @@ class MainActivity : ComponentActivity() {
                 if (isLocked) {
                     AppLockScreen(
                         lang = lang,
-                        onUnlockAttempt = { candidate ->
-                            val ok = SecurityHelper.verifyAppLock(data, candidate)
-                            if (ok) isLocked = false
-                            ok
+                        onUnlockAttempt = { candidate, done ->
+                            scope.launch {
+                                val ok = withContext(Dispatchers.Default) {
+                                    SecurityHelper.verifyAppLock(latestData, candidate)
+                                }
+                                if (ok) isLocked = false
+                                done(ok)
+                            }
                         }
                     )
                 } else {
                     Scaffold(
                         containerColor = palette.bg,
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
                         floatingActionButton = {
                             if (activeTab == "daily") {
                                 FloatingActionButton(
@@ -394,6 +731,7 @@ class MainActivity : ComponentActivity() {
                                     focusRunning = focusRunning,
                                     focusDisplaySeconds = if (focusMode == "stopwatch") focusElapsed else focusRemaining,
                                     onChangeDate = { changeDate(it) },
+                                    onSyncNow = { runSyncNow() },
                                     onOpenCalendar = { showCalendar = true },
                                     onOpenSearch = { showSearch = true },
                                     onOpenTemplates = { showTemplates = true },
@@ -402,49 +740,107 @@ class MainActivity : ComponentActivity() {
                                     onAddTask = { creatingTaskType = it },
                                     onEditTask = { editingTask = it },
                                     onToggleTask = { task ->
-                                        updateData(data.copy(tasks = data.tasks.map {
-                                            if (it.id == task.id) it.copy(isDone = !it.isDone, updatedAt = Storage.nowIso()) else it
+                                        val nextDone = !task.isDone
+                                        if (nextDone && focusedTaskId == task.id) {
+                                            flushFocusElapsed(stopTimer = true, clearTask = true)
+                                        }
+                                        val cur = latestData
+                                        updateData(cur.copy(tasks = cur.tasks.map {
+                                            if (it.id == task.id) it.copy(isDone = nextDone, updatedAt = Storage.nowIso()) else it
                                         }))
                                     },
+                                    onMoveTaskOrder = { task, delta ->
+                                        val ordered = data.tasks.filter { it.date == task.date && it.type != "hourly" }.sortedBy { it.sortOrder }.toMutableList()
+                                        val idx = ordered.indexOfFirst { it.id == task.id }
+                                        val swapIdx = idx + delta
+                                        if (idx >= 0 && swapIdx in ordered.indices) {
+                                            val tmp = ordered[idx]
+                                            ordered[idx] = ordered[swapIdx]
+                                            ordered[swapIdx] = tmp
+                                            val newOrders = ordered.mapIndexed { i, t -> t.id to i }.toMap()
+                                            updateData(data.copy(tasks = data.tasks.map { t ->
+                                                newOrders[t.id]?.let { t.copy(sortOrder = it, updatedAt = Storage.nowIso()) } ?: t
+                                            }))
+                                        }
+                                    },
                                     onMoveToTomorrow = { task ->
-                                        val nextDate = Jalali.addDaysIso(task.date, 1)
-                                        updateData(data.copy(tasks = data.tasks.map {
-                                            if (it.id == task.id) it.copy(date = nextDate, updatedAt = Storage.nowIso()) else it
-                                        }))
-                                        toast(Loc.t(lang, "به فردا منتقل شد", "Moved to next day"))
+                                        val prevDate = task.date
+                                        val prevRecId = task.recurrenceId
+                                        val nextDate = Jalali.addDaysIso(prevDate, 1)
+                                        val nowIso = Storage.nowIso()
+                                        val nextRules = if (!prevRecId.isNullOrBlank()) {
+                                            data.recurrenceRules.map { r ->
+                                                if (r.id == prevRecId) r.copy(excludedDates = (r.excludedDates + prevDate).distinct()) else r
+                                            }
+                                        } else data.recurrenceRules
+                                        updateData(data.copy(
+                                            tasks = data.tasks.map {
+                                                if (it.id == task.id) it.copy(date = nextDate, recurrenceId = null, updatedAt = nowIso) else it
+                                            },
+                                            recurrenceRules = nextRules
+                                        ))
+                                        showDeltaUndo(Loc.t(lang, "به فردا منتقل شد", "Moved to next day")) { cur ->
+                                            val revertedRules = if (!prevRecId.isNullOrBlank()) {
+                                                cur.recurrenceRules.map { r ->
+                                                    if (r.id == prevRecId) r.copy(excludedDates = r.excludedDates.filterNot { it == prevDate }) else r
+                                                }
+                                            } else cur.recurrenceRules
+                                            cur.copy(
+                                                tasks = cur.tasks.map {
+                                                    if (it.id == task.id) it.copy(date = prevDate, recurrenceId = prevRecId, updatedAt = Storage.nowIso()) else it
+                                                },
+                                                recurrenceRules = revertedRules
+                                            )
+                                        }
                                     },
                                     onStartFocus = { task ->
                                         if (focusedTaskId == task.id) {
-                                            focusRunning = !focusRunning
+                                            if (focusRunning) {
+                                                focusRunning = false
+                                                vm.focusAnchorRealtimeMs = 0L
+                                            } else {
+                                                if (focusMode != "stopwatch" && focusRemaining <= 0) {
+                                                    focusRemaining = configuredDurationForMode(focusMode)
+                                                }
+                                                anchorFocusClock()
+                                                focusRunning = true
+                                            }
                                         } else {
+                                            flushFocusElapsed(stopTimer = true, clearTask = false)
                                             focusedTaskId = task.id
                                             focusMode = "stopwatch"
                                             focusElapsed = 0
+                                            anchorFocusClock()
                                             focusRunning = true
                                         }
                                     },
                                     onChangeFocusMode = { mode ->
-                                        focusMode = mode
-                                        focusRunning = false
-                                        focusRemaining = when (mode) {
-                                            "short_break" -> data.getIntSetting("pomodoro_short_break_minutes", 5, 1, 30) * 60
-                                            "long_break" -> data.getIntSetting("pomodoro_long_break_minutes", 15, 5, 60) * 60
-                                            else -> data.getIntSetting("pomodoro_focus_minutes", 25, 5, 120) * 60
+                                        if (focusMode != mode) {
+                                            flushFocusElapsed(stopTimer = true, clearTask = false)
+                                            focusMode = mode
+                                            focusElapsed = 0
+                                            focusRemaining = configuredDurationForMode(mode)
+                                            vm.focusAnchorElapsed = 0
+                                            vm.focusAnchorRemaining = focusRemaining
+                                            vm.focusAnchorRealtimeMs = 0L
                                         }
                                     },
-                                    onPauseResumeFocus = { focusRunning = !focusRunning },
-                                    onStopFocus = {
-                                        val fid = focusedTaskId
-                                        val elapsed = focusElapsed
-                                        if (fid != null && elapsed > 0 && (focusMode == "stopwatch" || focusMode == "pomodoro")) {
-                                            updateData(data.copy(tasks = data.tasks.map {
-                                                if (it.id == fid) it.copy(actualSeconds = it.actualSeconds + elapsed, updatedAt = Storage.nowIso()) else it
-                                            }))
-                                            toast(Loc.t(lang, "زمان تمرکز ذخیره شد", "Focus time saved"))
+                                    onPauseResumeFocus = {
+                                        if (focusRunning) {
+                                            focusRunning = false
+                                            vm.focusAnchorRealtimeMs = 0L
+                                        } else if (focusedTaskId != null) {
+                                            if (focusMode != "stopwatch" && focusRemaining <= 0) {
+                                                focusRemaining = configuredDurationForMode(focusMode)
+                                            }
+                                            anchorFocusClock()
+                                            focusRunning = true
                                         }
-                                        focusedTaskId = null
-                                        focusRunning = false
-                                        focusElapsed = 0
+                                    },
+                                    onStopFocus = {
+                                        val hadTime = focusElapsed > 0 && (focusMode == "stopwatch" || focusMode == "pomodoro")
+                                        flushFocusElapsed(stopTimer = true, clearTask = true)
+                                        if (hadTime) toast(Loc.t(lang, "زمان تمرکز ذخیره شد", "Focus time saved"))
                                     },
                                     onSaveReport = { text ->
                                         val nextReports = data.dailyReports.toMutableMap()
@@ -458,10 +854,12 @@ class MainActivity : ComponentActivity() {
                                 "inbox" -> InboxScreen(
                                     lang = lang,
                                     items = data.inboxItems,
+                                    categories = data.categories,
                                     onAdd = { title, note ->
                                         val nowTs = Storage.nowIso()
                                         updateData(data.copy(inboxItems = data.inboxItems + InboxItem(id = newId("inb"), title = title, note = note, createdAt = nowTs, updatedAt = nowTs)))
                                     },
+                                    onEdit = { editingInbox = it },
                                     onMoveToDate = { item, targetDate ->
                                         val nowTs = Storage.nowIso()
                                         val task = TaskItem(
@@ -470,9 +868,19 @@ class MainActivity : ComponentActivity() {
                                             resultNote = item.note, subtasks = item.subtasks, createdAt = nowTs, updatedAt = nowTs
                                         )
                                         updateData(data.copy(inboxItems = data.inboxItems.filterNot { it.id == item.id }, tasks = data.tasks + task))
-                                        toast(Loc.t(lang, "منتقل شد به ${Jalali.formatShort(targetDate, true)}", "Moved to ${Jalali.formatShort(targetDate, false)}"))
+                                        showDeltaUndo(Loc.t(lang, "منتقل شد به ${Jalali.formatShort(targetDate, true)}", "Moved to ${Jalali.formatShort(targetDate, false)}")) { cur ->
+                                            cur.copy(
+                                                inboxItems = if (cur.inboxItems.any { it.id == item.id }) cur.inboxItems else cur.inboxItems + item,
+                                                tasks = cur.tasks.filterNot { it.id == task.id }
+                                            )
+                                        }
                                     },
-                                    onDelete = { item -> updateData(data.copy(inboxItems = data.inboxItems.filterNot { it.id == item.id })) }
+                                    onDelete = { item ->
+                                        updateData(data.copy(inboxItems = data.inboxItems.filterNot { it.id == item.id }))
+                                        showDeltaUndo(Loc.t(lang, "از صندوق حذف شد", "Removed from inbox")) { cur ->
+                                            if (cur.inboxItems.any { it.id == item.id }) cur else cur.copy(inboxItems = cur.inboxItems + item)
+                                        }
+                                    }
                                 )
 
                                 "goals" -> GoalsHabitsHubScreen(
@@ -485,14 +893,44 @@ class MainActivity : ComponentActivity() {
                                     onToggleArchiveGoal = { g ->
                                         updateData(data.copy(goals = data.goals.map { if (it.id == g.id) it.copy(isArchived = !it.isArchived) else it }))
                                     },
-                                    onDeleteGoal = { g -> updateData(data.copy(goals = data.goals.filterNot { it.id == g.id })) },
+                                    onDeleteGoal = { g ->
+                                        val linkedTaskIds = data.tasks.filter { it.goalId == g.id }.map { it.id }.toSet()
+                                        val linkedRuleIds = data.recurrenceRules.filter { it.goalId == g.id }.map { it.id }.toSet()
+                                        updateData(data.copy(
+                                            goals = data.goals.filterNot { it.id == g.id },
+                                            tasks = data.tasks.map { if (it.goalId == g.id) it.copy(goalId = null) else it },
+                                            recurrenceRules = data.recurrenceRules.map { if (it.goalId == g.id) it.copy(goalId = null) else it }
+                                        ))
+                                        showDeltaUndo(Loc.t(lang, "هدف حذف شد", "Goal deleted")) { cur ->
+                                            cur.copy(
+                                                goals = if (cur.goals.any { it.id == g.id }) cur.goals else cur.goals + g,
+                                                tasks = cur.tasks.map { if (it.id in linkedTaskIds) it.copy(goalId = g.id) else it },
+                                                recurrenceRules = cur.recurrenceRules.map { if (it.id in linkedRuleIds) it.copy(goalId = g.id) else it }
+                                            )
+                                        }
+                                    },
                                     onAddHabit = { title, color ->
                                         updateData(data.copy(habits = data.habits + HabitItem(id = newId("hab"), title = title, color = color, sortOrder = data.habits.size, createdAt = Storage.nowIso())))
                                     },
                                     onToggleHabitDate = { hid, iso ->
                                         updateData(data.copy(habitLogs = HabitHelper.toggle(data.habitLogs, hid, iso)))
                                     },
-                                    onDeleteHabit = { h -> updateData(data.copy(habits = data.habits.filterNot { it.id == h.id })) },
+                                    onDeleteHabit = { h ->
+                                        val removedDates = data.habitLogs.filterValues { h.id in it }.keys.toSet()
+                                        val cleanLogs = data.habitLogs.mapValues { (_, list) -> list.filterNot { it == h.id } }.filterValues { it.isNotEmpty() }
+                                        updateData(data.copy(habits = data.habits.filterNot { it.id == h.id }, habitLogs = cleanLogs))
+                                        showDeltaUndo(Loc.t(lang, "عادت حذف شد", "Habit deleted")) { cur ->
+                                            val restoredLogs = cur.habitLogs.toMutableMap()
+                                            removedDates.forEach { d ->
+                                                val list = (restoredLogs[d].orEmpty() + h.id).distinct()
+                                                restoredLogs[d] = list
+                                            }
+                                            cur.copy(
+                                                habits = if (cur.habits.any { it.id == h.id }) cur.habits else cur.habits + h,
+                                                habitLogs = restoredLogs
+                                            )
+                                        }
+                                    },
                                     onAddRecurrence = { title, type, startTime, endTime, days ->
                                         val rule = RecurrenceRule(
                                             id = newId("rec"), title = title, type = type,
@@ -500,17 +938,60 @@ class MainActivity : ComponentActivity() {
                                             startDate = Jalali.todayIso(), isActive = true, createdAt = Storage.nowIso()
                                         )
                                         var next = data.copy(recurrenceRules = data.recurrenceRules + rule)
-                                        next = PeriodHelper.ensureRecurringTasksForDate(next, selectedDate, Storage.nowIso())
+                                        val nowRec = Storage.nowIso()
+                                        val todayRec = Jalali.todayIso()
+                                        next = PeriodHelper.ensureRecurringTasksForDate(next, selectedDate, nowRec)
+                                        next = PeriodHelper.ensureRecurringTasksForDate(next, todayRec, nowRec)
+                                        next = PeriodHelper.ensureRecurringTasksForDate(next, Jalali.addDaysIso(todayRec, 1), nowRec)
                                         updateData(next)
                                         toast(Loc.t(lang, "قانون تکرار ثبت شد", "Recurring rule added"))
                                     },
+                                    onEditRecurrence = { editingRecurrence = it },
                                     onToggleRecurrenceActive = { rule ->
                                         updateData(data.copy(recurrenceRules = data.recurrenceRules.map {
                                             if (it.id == rule.id) it.copy(isActive = !it.isActive) else it
                                         }))
                                     },
                                     onDeleteRecurrence = { rule ->
-                                        updateData(data.copy(recurrenceRules = data.recurrenceRules.filterNot { it.id == rule.id }))
+                                        val linkedTaskIds = data.tasks.filter { it.recurrenceId == rule.id }.map { it.id }.toSet()
+                                        updateData(data.copy(
+                                            recurrenceRules = data.recurrenceRules.filterNot { it.id == rule.id },
+                                            tasks = data.tasks.map { if (it.recurrenceId == rule.id) it.copy(recurrenceId = null) else it }
+                                        ))
+                                        showDeltaUndo(Loc.t(lang, "قانون تکرار حذف شد", "Rule deleted")) { cur ->
+                                            cur.copy(
+                                                recurrenceRules = if (cur.recurrenceRules.any { it.id == rule.id }) cur.recurrenceRules else cur.recurrenceRules + rule,
+                                                tasks = cur.tasks.map { if (it.id in linkedTaskIds) it.copy(recurrenceId = rule.id) else it }
+                                            )
+                                        }
+                                    },
+                                    onJumpToTaskDate = { d ->
+                                        changeDate(d)
+                                        activeTab = "daily"
+                                    },
+                                    onAddCategory = { name, color ->
+                                        updateData(data.copy(categories = data.categories + CategoryItem(id = newId("cat"), name = name, color = color, sortOrder = data.categories.size, createdAt = Storage.nowIso())))
+                                    },
+                                    onDeleteCategory = { cid ->
+                                        val removedCat = data.categories.firstOrNull { it.id == cid }
+                                        val linkedTasks = data.tasks.filter { it.categoryId == cid }.map { it.id }.toSet()
+                                        val linkedInbox = data.inboxItems.filter { it.categoryId == cid }.map { it.id }.toSet()
+                                        val linkedRules = data.recurrenceRules.filter { it.categoryId == cid }.map { it.id }.toSet()
+                                        val linkedTplItems = data.dayTemplates.flatMap { it.items }.filter { it.categoryId == cid }.map { it.id }.toSet()
+                                        updateData(cleanDeleteCategory(data, cid))
+                                        if (removedCat != null) {
+                                            showDeltaUndo(Loc.t(lang, "دسته‌بندی حذف شد", "Category deleted")) { cur ->
+                                                cur.copy(
+                                                    categories = if (cur.categories.any { it.id == cid }) cur.categories else cur.categories + removedCat,
+                                                    tasks = cur.tasks.map { if (it.id in linkedTasks) it.copy(categoryId = cid) else it },
+                                                    inboxItems = cur.inboxItems.map { if (it.id in linkedInbox) it.copy(categoryId = cid) else it },
+                                                    recurrenceRules = cur.recurrenceRules.map { if (it.id in linkedRules) it.copy(categoryId = cid) else it },
+                                                    dayTemplates = cur.dayTemplates.map { tpl ->
+                                                        tpl.copy(items = tpl.items.map { if (it.id in linkedTplItems) it.copy(categoryId = cid) else it })
+                                                    }
+                                                )
+                                            }
+                                        }
                                     }
                                 )
 
@@ -531,15 +1012,28 @@ class MainActivity : ComponentActivity() {
                                     autoBackupCount = autoBackupCount,
                                     onSelectLanguage = { updateData(data.withSetting("language", it)) },
                                     onSelectTheme = { updateData(data.withSetting("theme", it)) },
-                                    onUpdateSettings = { pairs -> updateData(data.withSettings(pairs)) },
+                                    onUpdateSettings = { pairs ->
+                                        val onlyLocal = pairs.keys.isNotEmpty() && pairs.keys.all { Storage.isLocalOnlySettingKey(it) }
+                                        updateData(data.withSettings(pairs), preserveUpdatedAt = onlyLocal)
+                                    },
                                     onAddCategory = { name, color ->
                                         updateData(data.copy(categories = data.categories + CategoryItem(id = newId("cat"), name = name, color = color, sortOrder = data.categories.size, createdAt = Storage.nowIso())))
                                     },
-                                    onDeleteCategory = { cid -> updateData(data.copy(categories = data.categories.filterNot { it.id == cid })) },
-                                    onSetPinClick = { showSetPinDialog = true },
+                                    onDeleteCategory = { cid -> updateData(cleanDeleteCategory(data, cid)) },
+                                    onSetPinClick = {
+                                        if (SecurityHelper.isAppLockEnabled(data)) {
+                                            pendingPinVerifyAction = "change"
+                                        } else {
+                                            showSetPinDialog = true
+                                        }
+                                    },
                                     onClearPinClick = {
-                                        updateData(SecurityHelper.clearAppLock(data))
-                                        toast(Loc.t(lang, "قفل برنامه حذف شد", "App lock disabled"))
+                                        if (SecurityHelper.isAppLockEnabled(data)) {
+                                            pendingPinVerifyAction = "clear"
+                                        } else {
+                                            updateData(SecurityHelper.clearAppLock(data))
+                                            toast(Loc.t(lang, "قفل برنامه حذف شد", "App lock disabled"))
+                                        }
                                     },
                                     onLockNowClick = { isLocked = true },
                                     onPinWidgetClick = {
@@ -560,30 +1054,96 @@ class MainActivity : ComponentActivity() {
                                         toast(Loc.t(lang, "ویجت به‌روزرسانی شد", "Widget refreshed"))
                                     },
                                     onRunAutoBackupNow = {
-                                        val (next, f) = Storage.runAutoBackup(ctx, data, forceNow = true)
-                                        data = next
-                                        autoBackupCount = Storage.listAutoBackups(ctx).size
-                                        if (f != null) toast(Loc.t(lang, "پشتیبان خودکار ذخیره شد", "Auto-backup saved"))
+                                        scope.launch {
+                                            val (next, f, list) = withContext(Dispatchers.IO) {
+                                                val pair = Storage.runAutoBackup(appCtx, latestData, forceNow = true)
+                                                Triple(pair.first, pair.second, Storage.listAutoBackups(appCtx))
+                                            }
+                                            val abDate = next.getSetting("last_auto_backup_date", "")
+                                            val abAt = next.getSetting("last_auto_backup_at", "")
+                                            if (abDate.isNotBlank() || abAt.isNotBlank()) {
+                                                updateData(
+                                                    latestData.withSettings(mapOf("last_auto_backup_date" to abDate, "last_auto_backup_at" to abAt)),
+                                                    preserveUpdatedAt = true
+                                                )
+                                            }
+                                            autoBackupFiles = list
+                                            autoBackupCount = list.size
+                                            if (f != null) toast(Loc.t(lang, "پشتیبان خودکار ذخیره شد", "Auto-backup saved"))
+                                        }
+                                    },
+                                    autoBackupFiles = autoBackupFiles,
+                                    onRestoreAutoBackup = { file ->
+                                        scope.launch {
+                                            val prevSnap = latestData
+                                            val restored = withContext(Dispatchers.IO) {
+                                                try {
+                                                    val parsed = Storage.deserialize(file.readText(Charsets.UTF_8), strictSchema = true)
+                                                    Storage.createSafetyBackup(appCtx, "pre-restore")
+                                                    Storage.preserveLocalOnlySettings(prevSnap, parsed)
+                                                } catch (_: Exception) {
+                                                    null
+                                                }
+                                            }
+                                            if (restored == null) {
+                                                toast(Loc.t(lang, "خطا در بازیابی بکاپ", "Restore failed"))
+                                            } else {
+                                                stopTimerIfTaskGone(restored)
+                                                updateData(restored)
+                                                showDeltaUndo(Loc.t(lang, "نسخه پشتیبان بازیابی شد", "Snapshot restored")) { prevSnap }
+                                            }
+                                        }
                                     },
                                     onCloudSyncAction = { mode, url, token ->
-                                        scope.launch {
-                                            val res = when (mode) {
-                                                "push" -> CloudSync.push(data, url, token)
-                                                "pull" -> CloudSync.pull(data, url, token)
-                                                else -> CloudSync.smartSync(data, url, token)
-                                            }
-                                            if (res.ok && res.data != null) {
-                                                updateData(res.data, preserveUpdatedAt = true)
-                                                toast(res.message)
-                                            } else if (res.ok) {
-                                                toast(res.message)
-                                            } else {
-                                                toast(Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message)
+                                        val cleanUrl = CloudSync.normalizeBaseUrl(url)
+                                        val cleanTok = token.trim()
+                                        if (cleanUrl.isBlank() || cleanTok.isBlank()) {
+                                            val msg = if (url.isNotBlank() && cleanUrl.isBlank())
+                                                Loc.t(lang, "آدرس سرور نامعتبر است (فقط HTTPS مجاز است)", "Invalid server URL (HTTPS required)")
+                                            else Loc.t(lang, "آدرس سرور و SYNC_TOKEN را وارد کن", "Enter Server URL & SYNC_TOKEN")
+                                            toast(msg)
+                                        } else {
+                                            val prevSyncedStamp = lastSyncedStamp
+                                            val savedCreds = latestData.withSettings(mapOf("cloud_sync_url" to cleanUrl, "cloud_sync_token" to cleanTok))
+                                            updateData(savedCreds, preserveUpdatedAt = true)
+                                            lastSyncedStamp = prevSyncedStamp
+                                            scope.launch {
+                                                syncMutex.withLock {
+                                                    val cur = latestData
+                                                    val res = when (mode) {
+                                                        "push" -> CloudSync.push(cur, cleanUrl, cleanTok, lastCloudEtag)
+                                                        "pull" -> CloudSync.pull(cur, cleanUrl, cleanTok)
+                                                        else -> CloudSync.smartSync(cur, cleanUrl, cleanTok)
+                                                    }
+                                                    if (res.ok && res.data != null) {
+                                                        lastCloudEtag = res.etag
+                                                        if (mode == "pull" || latestData.updatedAt == cur.updatedAt) {
+                                                            if (res.direction == "pulled") {
+                                                                stopTimerIfTaskGone(res.data)
+                                                                updateData(res.data, preserveUpdatedAt = true)
+                                                            } else {
+                                                                lastSyncedStamp = res.data.updatedAt
+                                                                data = res.data
+                                                                saveSynced(res.data)
+                                                            }
+                                                        }
+                                                        toast(res.message)
+                                                    } else if (res.ok) {
+                                                        lastCloudEtag = res.etag
+                                                        lastSyncedStamp = cur.updatedAt
+                                                        toast(res.message)
+                                                    } else {
+                                                        toast(Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message)
+                                                    }
+                                                }
                                             }
                                         }
                                     },
                                     onOpenExportDialog = { showExportForDate = selectedDate },
-                                    onImportJson = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                                    onImportJson = {
+                                        vm.suppressNextLockOnStop = true
+                                        importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                    }
                                 )
                             }
                         }
@@ -614,6 +1174,8 @@ class MainActivity : ComponentActivity() {
                             lang = lang,
                             templates = data.dayTemplates,
                             currentDayTaskCount = dayTasks.size,
+                            onCreateEmptyTemplate = { creatingEmptyTemplate = true },
+                            onEditTemplate = { editingTemplate = it },
                             onSaveCurrentAsTemplate = { name ->
                                 val tpl = DayTemplate(
                                     id = newId("tpl"), name = name, createdAt = Storage.nowIso(),
@@ -635,10 +1197,18 @@ class MainActivity : ComponentActivity() {
                                         createdAt = nowTs, updatedAt = nowTs
                                     )
                                 }
+                                val addedIds = added.map { it.id }.toSet()
                                 updateData(data.copy(tasks = data.tasks + added))
-                                toast(Loc.t(lang, "قالب روی امروز اعمال شد", "Template applied"))
+                                showDeltaUndo(Loc.t(lang, "قالب روی امروز اعمال شد", "Template applied")) { cur ->
+                                    cur.copy(tasks = cur.tasks.filterNot { it.id in addedIds })
+                                }
                             },
-                            onDeleteTemplate = { tpl -> updateData(data.copy(dayTemplates = data.dayTemplates.filterNot { it.id == tpl.id })) },
+                            onDeleteTemplate = { tpl ->
+                                updateData(data.copy(dayTemplates = data.dayTemplates.filterNot { it.id == tpl.id }))
+                                showDeltaUndo(Loc.t(lang, "قالب حذف شد", "Template deleted")) { cur ->
+                                    if (cur.dayTemplates.any { it.id == tpl.id }) cur else cur.copy(dayTemplates = cur.dayTemplates + tpl)
+                                }
+                            },
                             onDismiss = { showTemplates = false }
                         )
                     }
@@ -650,12 +1220,37 @@ class MainActivity : ComponentActivity() {
                             onConfirm = { selected, removeOld ->
                                 val nowTs = Storage.nowIso()
                                 val tIso = Jalali.todayIso()
-                                val moved = selected.map {
-                                    it.copy(id = newId("task"), date = tIso, isDone = false, actualSeconds = 0, createdAt = nowTs, updatedAt = nowTs)
+                                var todayStarredCount = latestData.tasks.count { it.date == tIso && it.isStarred }
+                                val moved = selected.map { orig ->
+                                    val keepStar = if (removeOld && orig.isStarred && todayStarredCount < 3) {
+                                        todayStarredCount++
+                                        true
+                                    } else false
+                                    orig.copy(
+                                        id = newId("task"),
+                                        date = tIso,
+                                        isDone = false,
+                                        resultNote = if (removeOld) orig.resultNote else "",
+                                        actualSeconds = if (removeOld) orig.actualSeconds else 0,
+                                        isStarred = keepStar,
+                                        recurrenceId = null,
+                                        createdAt = nowTs,
+                                        updatedAt = nowTs
+                                    )
                                 }
                                 val selIds = selected.map { it.id }.toSet()
-                                val base = if (removeOld) data.tasks.filterNot { selIds.contains(it.id) } else data.tasks
-                                updateData(data.copy(tasks = base + moved))
+                                val movedRecIds = selected.mapNotNull { it.recurrenceId }.toSet()
+                                if (removeOld && focusedTaskId != null && focusedTaskId in selIds) {
+                                    flushFocusElapsed(stopTimer = true, clearTask = true)
+                                }
+                                val cur = latestData
+                                val nextRules = if (removeOld && movedRecIds.isNotEmpty()) {
+                                    cur.recurrenceRules.map { r ->
+                                        if (r.id in movedRecIds) r.copy(excludedDates = (r.excludedDates + yIso).distinct()) else r
+                                    }
+                                } else cur.recurrenceRules
+                                val base = if (removeOld) cur.tasks.filterNot { selIds.contains(it.id) } else cur.tasks
+                                updateData(cur.copy(tasks = base + moved, recurrenceRules = nextRules))
                                 toast(Loc.t(lang, "${Jalali.toPersianDigits(moved.size)} کار منتقل شد", "${moved.size} tasks moved"))
                             },
                             onDismiss = { yesterdayReview = null }
@@ -667,24 +1262,55 @@ class MainActivity : ComponentActivity() {
                             activeDate = expDate,
                             onExportMarkdown = { s, e, t ->
                                 pendingExportPayload = Exporter.buildMarkdown(lang, data, s, e, t) to "text/markdown"
+                                vm.suppressNextLockOnStop = true
                                 createDocLauncher.launch("rooznegar-$s.md")
                             },
                             onExportIcs = { s, e ->
                                 pendingExportPayload = Exporter.buildIcs(data, s, e) to "text/calendar"
+                                vm.suppressNextLockOnStop = true
                                 createDocLauncher.launch("rooznegar-$s.ics")
                             },
                             onPrintPdf = { s, e, t ->
                                 val html = Exporter.buildHtml(lang, data, s, e, t)
+                                vm.suppressNextLockOnStop = true
                                 Exporter.printHtml(ctx, t, html)
                             },
                             onExportPlainJson = {
-                                pendingExportPayload = Storage.serialize(data) to "application/json"
+                                pendingExportPayload = Storage.serialize(data, stripLocalSecrets = true) to "application/json"
+                                vm.suppressNextLockOnStop = true
                                 createDocLauncher.launch(Jalali.buildBackupFileName())
                             },
                             onExportEncryptedJson = {
-                                pendingEncryptExport = Storage.serialize(data)
+                                pendingEncryptExport = Storage.serialize(data, stripLocalSecrets = true)
                             },
                             onDismiss = { showExportForDate = null }
+                        )
+                    }
+                    pendingPinVerifyAction?.let { action ->
+                        PassphraseDialog(
+                            lang = lang,
+                            title = if (action == "clear") Loc.t(lang, "تأیید حذف قفل برنامه", "Verify Current PIN")
+                                    else Loc.t(lang, "تأیید رمز فعلی", "Verify Current PIN"),
+                            subtitle = Loc.t(lang, "برای تغییر یا حذف قفل، ابتدا رمز فعلی را وارد کن.", "Enter your current PIN/passphrase to continue."),
+                            requireConfirm = false,
+                            onConfirm = { candidate ->
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.Default) {
+                                        SecurityHelper.verifyAppLock(latestData, candidate)
+                                    }
+                                    if (ok) {
+                                        if (action == "clear") {
+                                            updateData(SecurityHelper.clearAppLock(latestData), preserveUpdatedAt = true)
+                                            toast(Loc.t(lang, "قفل برنامه حذف شد", "App lock disabled"))
+                                        } else {
+                                            showSetPinDialog = true
+                                        }
+                                    } else {
+                                        toast(Loc.t(lang, "رمز فعلی نادرست است", "Incorrect current PIN"))
+                                    }
+                                }
+                            },
+                            onDismiss = { pendingPinVerifyAction = null }
                         )
                     }
                     if (showSetPinDialog) {
@@ -694,8 +1320,17 @@ class MainActivity : ComponentActivity() {
                             subtitle = Loc.t(lang, "با این رمز هنگام باز کردن برنامه از اطلاعات محافظت می‌شود.", "Protects access when opening Rooznegar."),
                             requireConfirm = true,
                             onConfirm = { pin ->
-                                updateData(SecurityHelper.setAppLock(data, pin))
-                                toast(Loc.t(lang, "قفل برنامه فعال شد", "App lock enabled"))
+                                scope.launch {
+                                    val locked = withContext(Dispatchers.Default) {
+                                        try { SecurityHelper.setAppLock(latestData, pin) } catch (_: Exception) { null }
+                                    }
+                                    if (locked != null) {
+                                        updateData(locked, preserveUpdatedAt = true)
+                                        toast(Loc.t(lang, "قفل برنامه فعال شد", "App lock enabled"))
+                                    } else {
+                                        toast(Loc.t(lang, "رمز نامعتبر است (حداقل ۴ نویسه).", "Invalid PIN (minimum 4 characters)."))
+                                    }
+                                }
                             },
                             onDismiss = { showSetPinDialog = false }
                         )
@@ -707,9 +1342,14 @@ class MainActivity : ComponentActivity() {
                             subtitle = Loc.t(lang, "با AES-256-CBC + HMAC-SHA256 رمزگذاری می‌شود و در دسکتاپ هم باز می‌شود.", "Encrypted with AES-256-CBC + HMAC-SHA256 (compatible with desktop)."),
                             requireConfirm = true,
                             onConfirm = { pass ->
-                                val enc = SecurityHelper.encryptBackupPayload(plainJson, pass)
-                                pendingExportPayload = enc to "application/json"
-                                createDocLauncher.launch(Jalali.buildBackupFileName().replace(".json", ".enc.json"))
+                                scope.launch {
+                                    val enc = withContext(Dispatchers.Default) {
+                                        SecurityHelper.encryptBackupPayload(plainJson, pass)
+                                    }
+                                    pendingExportPayload = enc to "application/json"
+                                    vm.suppressNextLockOnStop = true
+                                    createDocLauncher.launch(Jalali.buildBackupFileName().replace(".json", ".enc.json"))
+                                }
                             },
                             onDismiss = { pendingEncryptExport = null }
                         )
@@ -721,13 +1361,22 @@ class MainActivity : ComponentActivity() {
                             subtitle = Loc.t(lang, "گذرواژه فایل پشتیبان را وارد کن.", "Enter the passphrase for this encrypted backup."),
                             requireConfirm = false,
                             onConfirm = { pass ->
-                                try {
-                                    val plain = SecurityHelper.decryptBackupPayload(encRaw, pass)
-                                    val imported = Storage.deserialize(plain)
-                                    updateData(imported)
-                                    toast(Loc.t(lang, "پشتیبان رمزگذاری‌شده بازیابی شد", "Encrypted backup restored"))
-                                } catch (_: Exception) {
-                                    toast(Loc.t(lang, "گذرواژه نادرست است یا فایل خراب است", "Wrong passphrase or corrupted file"))
+                                scope.launch {
+                                    val imported = withContext(Dispatchers.Default) {
+                                        try {
+                                            val plain = SecurityHelper.decryptBackupPayload(encRaw, pass)
+                                            Storage.preserveLocalOnlySettings(latestData, Storage.deserialize(plain, strictSchema = true))
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                    }
+                                    if (imported == null) {
+                                        toast(Loc.t(lang, "گذرواژه نادرست است یا فایل خراب است", "Wrong passphrase or corrupted file"))
+                                    } else {
+                                        withContext(Dispatchers.IO) { Storage.createSafetyBackup(appCtx, "pre-import") }
+                                        updateData(imported)
+                                        toast(Loc.t(lang, "پشتیبان رمزگذاری‌شده بازیابی شد", "Encrypted backup restored"))
+                                    }
                                 }
                             },
                             onDismiss = { pendingEncryptedImportRaw = null }
@@ -736,9 +1385,10 @@ class MainActivity : ComponentActivity() {
 
                     val createType = creatingTaskType
                     if (createType != null) {
+                        val dayTasks = data.tasks.filter { it.date == selectedDate }
                         TaskEditorDialog(
                             lang = lang, initial = null, defaultDate = selectedDate, defaultType = createType,
-                            categories = data.categories, goals = data.goals,
+                            dayTasks = dayTasks, categories = data.categories, goals = data.goals,
                             onSave = { created ->
                                 val nowTs = Storage.nowIso()
                                 updateData(data.copy(tasks = data.tasks + created.copy(createdAt = nowTs, updatedAt = nowTs, sortOrder = data.tasks.size)))
@@ -748,16 +1398,143 @@ class MainActivity : ComponentActivity() {
                     }
                     val editTask = editingTask
                     if (editTask != null) {
+                        val dayTasks = data.tasks.filter { it.date == editTask.date }
                         TaskEditorDialog(
                             lang = lang, initial = editTask, defaultDate = editTask.date,
-                            categories = data.categories, goals = data.goals,
+                            dayTasks = dayTasks, categories = data.categories, goals = data.goals,
                             onSave = { updatedTask ->
                                 updateData(data.copy(tasks = data.tasks.map {
                                     if (it.id == updatedTask.id) updatedTask.copy(updatedAt = Storage.nowIso()) else it
                                 }))
                             },
-                            onDelete = { toDelete -> updateData(data.copy(tasks = data.tasks.filterNot { it.id == toDelete.id })) },
+                            onDuplicate = { src ->
+                                val nowTs = Storage.nowIso()
+                                val dup = src.copy(id = newId("task"), isDone = false, isStarred = false, actualSeconds = 0, sortOrder = data.tasks.size, createdAt = nowTs, updatedAt = nowTs)
+                                updateData(data.copy(tasks = data.tasks + dup))
+                                toast(Loc.t(lang, "کپی کار ساخته شد", "Task duplicated"))
+                            },
+                            onDelete = { toDelete ->
+                                if (!toDelete.recurrenceId.isNullOrBlank()) {
+                                    pendingRecurringDelete = toDelete
+                                } else {
+                                    if (focusedTaskId == toDelete.id) flushFocusElapsed(stopTimer = true, clearTask = true)
+                                    val cur = latestData
+                                    updateData(cur.copy(tasks = cur.tasks.filterNot { it.id == toDelete.id }))
+                                    showDeltaUndo(Loc.t(lang, "کار حذف شد", "Task deleted")) { c ->
+                                        if (c.tasks.any { it.id == toDelete.id }) c else c.copy(tasks = c.tasks + toDelete)
+                                    }
+                                }
+                            },
                             onDismiss = { editingTask = null }
+                        )
+                    }
+                    pendingRecurringDelete?.let { recTask ->
+                        RecurringDeleteChoiceDialog(
+                            lang = lang,
+                            taskTitle = recTask.title,
+                            onDeleteOnlyThisDay = {
+                                if (focusedTaskId == recTask.id) flushFocusElapsed(stopTimer = true, clearTask = true)
+                                val cur = latestData
+                                val nextRules = cur.recurrenceRules.map { r ->
+                                    if (r.id == recTask.recurrenceId) r.copy(excludedDates = (r.excludedDates + recTask.date).distinct()) else r
+                                }
+                                updateData(cur.copy(tasks = cur.tasks.filterNot { it.id == recTask.id }, recurrenceRules = nextRules))
+                                showDeltaUndo(Loc.t(lang, "فقط برای امروز حذف شد", "Skipped for today")) { c ->
+                                    c.copy(
+                                        tasks = if (c.tasks.any { it.id == recTask.id }) c.tasks else c.tasks + recTask,
+                                        recurrenceRules = c.recurrenceRules.map { r ->
+                                            if (r.id == recTask.recurrenceId) r.copy(excludedDates = r.excludedDates.filterNot { it == recTask.date }) else r
+                                        }
+                                    )
+                                }
+                            },
+                            onDeleteEntireRule = {
+                                val rid = recTask.recurrenceId
+                                val removedRule = data.recurrenceRules.firstOrNull { it.id == rid }
+                                val linkedIds = data.tasks.filter { it.recurrenceId == rid && it.id != recTask.id }.map { it.id }.toSet()
+                                if (focusedTaskId == recTask.id) flushFocusElapsed(stopTimer = true, clearTask = true)
+                                val cur = latestData
+                                updateData(
+                                    cur.copy(
+                                        tasks = cur.tasks
+                                            .filterNot { it.id == recTask.id }
+                                            .map { if (it.recurrenceId == rid) it.copy(recurrenceId = null) else it },
+                                        recurrenceRules = cur.recurrenceRules.filterNot { it.id == rid }
+                                    )
+                                )
+                                showDeltaUndo(Loc.t(lang, "قانون تکرار حذف شد", "Recurring rule deleted")) { c ->
+                                    c.copy(
+                                        tasks = (if (c.tasks.any { it.id == recTask.id }) c.tasks else c.tasks + recTask)
+                                            .map { if (it.id in linkedIds) it.copy(recurrenceId = rid) else it },
+                                        recurrenceRules = if (removedRule != null && c.recurrenceRules.none { it.id == removedRule.id }) c.recurrenceRules + removedRule else c.recurrenceRules
+                                    )
+                                }
+                            },
+                            onDismiss = { pendingRecurringDelete = null }
+                        )
+                    }
+                    editingInbox?.let { inb ->
+                        InboxEditorDialog(
+                            lang = lang, initial = inb, categories = data.categories,
+                            onSave = { upd ->
+                                updateData(data.copy(inboxItems = data.inboxItems.map { if (it.id == upd.id) upd.copy(updatedAt = Storage.nowIso()) else it }))
+                            },
+                            onDelete = { del ->
+                                updateData(data.copy(inboxItems = data.inboxItems.filterNot { it.id == del.id }))
+                                showDeltaUndo(Loc.t(lang, "از صندوق حذف شد", "Removed from inbox")) { c ->
+                                    if (c.inboxItems.any { it.id == del.id }) c else c.copy(inboxItems = c.inboxItems + del)
+                                }
+                            },
+                            onDismiss = { editingInbox = null }
+                        )
+                    }
+                    editingRecurrence?.let { r ->
+                        RecurrenceEditorDialog(
+                            lang = lang, initial = r, categories = data.categories, goals = data.goals,
+                            onSave = { upd ->
+                                var next = data.copy(recurrenceRules = data.recurrenceRules.map { if (it.id == upd.id) upd else it })
+                                val nowRec = Storage.nowIso()
+                                val todayRec = Jalali.todayIso()
+                                next = PeriodHelper.ensureRecurringTasksForDate(next, selectedDate, nowRec)
+                                next = PeriodHelper.ensureRecurringTasksForDate(next, todayRec, nowRec)
+                                next = PeriodHelper.ensureRecurringTasksForDate(next, Jalali.addDaysIso(todayRec, 1), nowRec)
+                                updateData(next)
+                                toast(Loc.t(lang, "قانون تکرار ذخیره شد", "Rule updated"))
+                            },
+                            onDelete = { del ->
+                                val linkedIds = data.tasks.filter { it.recurrenceId == del.id }.map { it.id }.toSet()
+                                updateData(data.copy(
+                                    recurrenceRules = data.recurrenceRules.filterNot { it.id == del.id },
+                                    tasks = data.tasks.map { if (it.recurrenceId == del.id) it.copy(recurrenceId = null) else it }
+                                ))
+                                showDeltaUndo(Loc.t(lang, "قانون تکرار حذف شد", "Rule deleted")) { c ->
+                                    c.copy(
+                                        recurrenceRules = if (c.recurrenceRules.any { it.id == del.id }) c.recurrenceRules else c.recurrenceRules + del,
+                                        tasks = c.tasks.map { if (it.id in linkedIds) it.copy(recurrenceId = del.id) else it }
+                                    )
+                                }
+                            },
+                            onDismiss = { editingRecurrence = null }
+                        )
+                    }
+                    if (creatingEmptyTemplate) {
+                        FullDayTemplateEditorDialog(
+                            lang = lang, initial = null, categories = data.categories,
+                            onSave = { tpl ->
+                                updateData(data.copy(dayTemplates = data.dayTemplates + tpl))
+                                toast(Loc.t(lang, "قالب جدید ساخته شد", "Template created"))
+                            },
+                            onDismiss = { creatingEmptyTemplate = false }
+                        )
+                    }
+                    editingTemplate?.let { tpl ->
+                        FullDayTemplateEditorDialog(
+                            lang = lang, initial = tpl, categories = data.categories,
+                            onSave = { upd ->
+                                updateData(data.copy(dayTemplates = data.dayTemplates.map { if (it.id == upd.id) upd else it }))
+                                toast(Loc.t(lang, "قالب ذخیره شد", "Template updated"))
+                            },
+                            onDismiss = { editingTemplate = null }
                         )
                     }
                 }

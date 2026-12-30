@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
@@ -66,27 +68,52 @@ fun TaskEditorDialog(
     initial: TaskItem?,
     defaultDate: String,
     defaultType: String = "free",
+    dayTasks: List<TaskItem> = emptyList(),
     categories: List<CategoryItem>,
     goals: List<GoalItem>,
     onSave: (TaskItem) -> Unit,
+    onDuplicate: ((TaskItem) -> Unit)? = null,
     onDelete: ((TaskItem) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val palette = LocalRoozPalette.current
-    var title by remember { mutableStateOf(initial?.title ?: "") }
-    var type by remember { mutableStateOf(initial?.type ?: defaultType) }
-    var startTime by remember { mutableStateOf(initial?.startTime ?: "09:00") }
-    var endTime by remember { mutableStateOf(initial?.endTime ?: "10:00") }
-    var priority by remember { mutableStateOf(initial?.priority ?: "medium") }
-    var isStarred by remember { mutableStateOf(initial?.isStarred ?: false) }
-    var categoryId by remember { mutableStateOf(initial?.categoryId) }
-    var goalId by remember { mutableStateOf(initial?.goalId) }
-    var estText by remember { mutableStateOf(initial?.estimatedMinutes?.toString() ?: "") }
-    var resultNote by remember { mutableStateOf(initial?.resultNote ?: "") }
-    var newSubtask by remember { mutableStateOf("") }
-    val subtasks = remember {
+    val formKey = initial?.id ?: "__new__"
+    var title by remember(formKey) { mutableStateOf(initial?.title ?: "") }
+    var type by remember(formKey) { mutableStateOf(initial?.type ?: defaultType) }
+    var startTime by remember(formKey) { mutableStateOf(initial?.startTime ?: "09:00") }
+    var endTime by remember(formKey) { mutableStateOf(initial?.endTime ?: "10:00") }
+    var priority by remember(formKey) { mutableStateOf(initial?.priority ?: "medium") }
+    var isStarred by remember(formKey) { mutableStateOf(initial?.isStarred ?: false) }
+    var categoryId by remember(formKey) { mutableStateOf(initial?.categoryId) }
+    var goalId by remember(formKey) { mutableStateOf(initial?.goalId) }
+    var estText by remember(formKey) { mutableStateOf(initial?.estimatedMinutes?.toString() ?: "") }
+    var resultNote by remember(formKey) { mutableStateOf(initial?.resultNote ?: "") }
+    var newSubtask by remember(formKey) { mutableStateOf("") }
+    val subtasks = remember(formKey) {
         mutableStateListOf<SubtaskItem>().apply {
             addAll(initial?.subtasks ?: emptyList())
+        }
+    }
+    var starWarn by remember(formKey) { mutableStateOf("") }
+    var timeErr by remember(formKey) { mutableStateOf("") }
+
+    val otherStarredCount = remember(dayTasks, initial) {
+        dayTasks.count { it.isStarred && it.id != initial?.id }
+    }
+    val hasOverlap = remember(type, startTime, endTime, dayTasks, initial) {
+        if (type != "hourly") false
+        else {
+            val s1 = FormatHelper.parseTimeMinutes(startTime)
+            val e1 = FormatHelper.parseTimeMinutes(endTime)
+            if (s1 == null || e1 == null || e1 <= s1) false
+            else dayTasks.any { other ->
+                other.id != initial?.id && other.type == "hourly" &&
+                    run {
+                        val s2 = FormatHelper.parseTimeMinutes(other.startTime)
+                        val e2 = FormatHelper.parseTimeMinutes(other.endTime)
+                        s2 != null && e2 != null && e2 > s2 && s1 < e2 && s2 < e1
+                    }
+            }
         }
     }
 
@@ -97,6 +124,7 @@ fun TaskEditorDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 24.dp)
                 .border(1.dp, palette.border, RoundedCornerShape(22.dp)),
             shape = RoundedCornerShape(22.dp),
@@ -120,12 +148,27 @@ fun TaskEditorDialog(
                         color = palette.text
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { isStarred = !isStarred }) {
+                        IconButton(onClick = {
+                            if (!isStarred && otherStarredCount >= 3) {
+                                starWarn = Loc.t(lang, "حداکثر ۳ کار کلیدی (ستاره‌دار) در روز مجاز است.", "Max 3 starred tasks per day.")
+                            } else {
+                                isStarred = !isStarred
+                                starWarn = ""
+                            }
+                        }) {
                             Icon(
                                 imageVector = if (isStarred) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                                 contentDescription = null,
                                 tint = if (isStarred) Color(0xFFD97706) else palette.textMuted
                             )
+                        }
+                        if (initial != null && onDuplicate != null) {
+                            IconButton(onClick = {
+                                onDuplicate(initial)
+                                onDismiss()
+                            }) {
+                                Icon(Icons.Rounded.ContentCopy, Loc.t(lang, "کپی", "Duplicate"), tint = palette.textSecondary)
+                            }
                         }
                         if (initial != null && onDelete != null) {
                             IconButton(onClick = {
@@ -136,6 +179,17 @@ fun TaskEditorDialog(
                             }
                         }
                     }
+                }
+
+                if (starWarn.isNotBlank()) {
+                    Text(starWarn, color = palette.warning, style = MaterialTheme.typography.labelSmall)
+                }
+                if (hasOverlap) {
+                    Text(
+                        Loc.t(lang, "⚠️ این بازه زمانی با یک کار ساعتی دیگر تداخل دارد.", "⚠️ Overlaps with another scheduled task."),
+                        color = palette.danger,
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
 
                 OutlinedTextField(
@@ -162,7 +216,7 @@ fun TaskEditorDialog(
                                         if (selected) palette.accent else palette.border,
                                         RoundedCornerShape(10.dp)
                                     )
-                                    .clickable { type = id }
+                                    .clickable { type = id; timeErr = "" }
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -180,7 +234,7 @@ fun TaskEditorDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = startTime,
-                            onValueChange = { startTime = it },
+                            onValueChange = { startTime = it; timeErr = "" },
                             label = { Text(Loc.t(lang, "شروع (HH:mm)", "Start")) },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
@@ -188,12 +242,15 @@ fun TaskEditorDialog(
                         )
                         OutlinedTextField(
                             value = endTime,
-                            onValueChange = { endTime = it },
+                            onValueChange = { endTime = it; timeErr = "" },
                             label = { Text(Loc.t(lang, "پایان (HH:mm)", "End")) },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp)
                         )
+                    }
+                    if (timeErr.isNotBlank()) {
+                        Text(timeErr, style = MaterialTheme.typography.labelSmall, color = palette.danger)
                     }
                 }
 
@@ -291,7 +348,7 @@ fun TaskEditorDialog(
                 )
 
                 // Active goals selector
-                val activeGoals = goals.filter { !it.isArchived }
+                val activeGoals = goals.filter { !it.isArchived || it.id == initial?.goalId }
                 if (activeGoals.isNotEmpty()) {
                     Text(
                         Loc.t(lang, "اتصال به هدف", "Link to goal"),
@@ -393,12 +450,28 @@ fun TaskEditorDialog(
                         onClick = {
                             val trimmed = title.trim()
                             if (trimmed.isEmpty()) return@Button
+                            var normStart: String? = null
+                            var normEnd: String? = null
+                            if (type == "hourly") {
+                                normStart = FormatHelper.normalizeTimeHHmm(startTime)
+                                normEnd = FormatHelper.normalizeTimeHHmm(endTime)
+                                val sm = FormatHelper.parseTimeMinutes(normStart)
+                                val em = FormatHelper.parseTimeMinutes(normEnd)
+                                if (normStart == null || normEnd == null || sm == null || em == null) {
+                                    timeErr = Loc.t(lang, "فرمت ساعت نامعتبر است (مثال: 09:30).", "Invalid time format (e.g. 09:30).")
+                                    return@Button
+                                }
+                                if (em <= sm) {
+                                    timeErr = Loc.t(lang, "ساعت پایان باید بعد از شروع باشد.", "End time must be after start time.")
+                                    return@Button
+                                }
+                            }
                             val est = Jalali.normalizeDigits(estText).trim().toIntOrNull()?.takeIf { it in 1..1440 }
                             val result = (initial ?: TaskItem(id = newId("task"), date = defaultDate)).copy(
                                 title = trimmed,
                                 type = type,
-                                startTime = if (type == "hourly") startTime.trim().ifEmpty { null } else null,
-                                endTime = if (type == "hourly") endTime.trim().ifEmpty { null } else null,
+                                startTime = if (type == "hourly") normStart else null,
+                                endTime = if (type == "hourly") normEnd else null,
                                 priority = priority,
                                 isStarred = isStarred,
                                 categoryId = categoryId,

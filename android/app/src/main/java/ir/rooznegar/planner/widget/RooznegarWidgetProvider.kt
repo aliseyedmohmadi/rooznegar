@@ -9,13 +9,18 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.util.Base64
 import android.view.View
 import android.widget.RemoteViews
 import ir.rooznegar.planner.MainActivity
 import ir.rooznegar.planner.R
 import ir.rooznegar.planner.core.Jalali
 import ir.rooznegar.planner.core.Loc
+import ir.rooznegar.planner.data.CloudSync
 import ir.rooznegar.planner.data.Storage
+import ir.rooznegar.planner.notifications.ReminderScheduler
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 class RooznegarWidgetProvider : AppWidgetProvider() {
 
@@ -27,46 +32,76 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        when (intent.action) {
+        val action = intent.action ?: return
+        if (action != ACTION_REFRESH && action != ACTION_TOGGLE_TASK && action != ACTION_OPEN_TASK) return
+        if (!hasValidInternalToken(context, intent)) return
+        when (action) {
             ACTION_REFRESH -> refreshAll(context)
             ACTION_TOGGLE_TASK -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
-                val data = Storage.load(context)
-                val now = Storage.nowIso()
-                val updated = data.copy(
-                    updatedAt = now,
-                    tasks = data.tasks.map {
-                        if (it.id == taskId) it.copy(isDone = !it.isDone, updatedAt = now) else it
-                    }
-                )
-                Storage.save(context, updated, preserveUpdatedAt = true)
-                refreshAll(context)
-                val syncUrl = updated.getSetting("cloud_sync_url", "")
-                val syncTok = updated.getSetting("cloud_sync_token", "")
-                val syncAuto = updated.getSetting("cloud_sync_auto", "1") == "1"
-                if (syncAuto && syncUrl.isNotBlank() && syncTok.isNotBlank()) {
-                    val pending = goAsync()
-                    Thread {
-                        try {
-                            val base = syncUrl.trim().trimEnd('/').removeSuffix("/mcp").removeSuffix("/api/sync").trimEnd('/')
-                            val conn = (java.net.URL("$base/api/sync").openConnection() as java.net.HttpURLConnection).apply {
-                                requestMethod = "PUT"
-                                doOutput = true
-                                connectTimeout = 10000
-                                readTimeout = 10000
-                                setRequestProperty("Authorization", "Bearer ${syncTok.trim()}")
-                                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val appCtx = context.applicationContext
+                val pending = goAsync()
+                Thread {
+                    val startMs = android.os.SystemClock.elapsedRealtime()
+                    try {
+                        val data = Storage.load(appCtx)
+                        val prevTask = data.tasks.firstOrNull { it.id == taskId } ?: return@Thread
+                        val desiredDone = !prevTask.isDone
+                        val now = Storage.nowIso()
+                        val updated = data.copy(
+                            updatedAt = now,
+                            tasks = data.tasks.map {
+                                if (it.id == taskId) it.copy(isDone = desiredDone, updatedAt = now) else it
                             }
-                            val bytes = Storage.serialize(updated).toByteArray(Charsets.UTF_8)
-                            conn.outputStream.use { it.write(bytes) }
-                            conn.responseCode
-                            conn.disconnect()
-                        } catch (_: Exception) {
-                        } finally {
-                            pending.finish()
+                        )
+                        Storage.save(appCtx, updated, preserveUpdatedAt = true)
+                        refreshAll(appCtx)
+                        ReminderScheduler.rescheduleAll(appCtx, updated)
+                        val syncUrl = updated.getSetting("cloud_sync_url", "")
+                        val syncTok = updated.getSetting("cloud_sync_token", "")
+                        val syncAuto = updated.getSetting("cloud_sync_auto", "1") == "1"
+                        val base = CloudSync.normalizeBaseUrl(syncUrl)
+                        if (syncAuto && base.isNotEmpty() && syncTok.isNotBlank()) {
+                            kotlinx.coroutines.runBlocking {
+                                val res = CloudSync.smartSync(updated, base, syncTok, timeoutMs = 2500)
+                                val elapsed = android.os.SystemClock.elapsedRealtime() - startMs
+                                if (res.ok && res.direction == "pulled" && res.data != null) {
+                                    // Re-read local disk to avoid clobbering concurrent toggles made in-flight
+                                    val latestLocal = Storage.load(appCtx)
+                                    val localT = latestLocal.tasks.firstOrNull { it.id == taskId }
+                                    val finalDone = if (latestLocal.updatedAt != now && localT != null) localT.isDone else desiredDone
+                                    val target = res.data.tasks.firstOrNull { it.id == taskId }
+                                    val needsPush = target != null && target.isDone != finalDone
+                                    val toggled = if (needsPush) {
+                                        val now2 = Storage.nowIso()
+                                        res.data.copy(
+                                            updatedAt = now2,
+                                            tasks = res.data.tasks.map {
+                                                if (it.id == taskId) it.copy(isDone = finalDone, updatedAt = now2) else it
+                                            }
+                                        )
+                                    } else {
+                                        res.data
+                                    }
+                                    Storage.save(appCtx, toggled, preserveUpdatedAt = true)
+                                    refreshAll(appCtx)
+                                    ReminderScheduler.rescheduleAll(appCtx, toggled)
+                                    if (needsPush && elapsed < 5000L) {
+                                        val pRes = CloudSync.push(toggled, base, syncTok, res.etag, timeoutMs = 2500)
+                                        if (pRes.ok && pRes.data != null) {
+                                            Storage.save(appCtx, pRes.data, preserveUpdatedAt = true)
+                                        }
+                                    }
+                                } else if (res.ok && res.direction == "pushed" && res.data != null) {
+                                    Storage.save(appCtx, res.data, preserveUpdatedAt = true)
+                                }
+                            }
                         }
-                    }.start()
-                }
+                    } catch (_: Exception) {
+                    } finally {
+                        pending.finish()
+                    }
+                }.start()
             }
             ACTION_OPEN_TASK -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID)
@@ -86,6 +121,29 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
         const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_NEW_TASK = "extra_new_task"
         const val EXTRA_OPEN_TASK_ID = "extra_open_task_id"
+        private const val EXTRA_INTERNAL_TOKEN = "extra_internal_token"
+        private const val SEC_PREFS = "rz_widget_sec"
+        private const val SEC_TOKEN_KEY = "internal_token"
+
+        private fun getOrCreateInternalToken(context: Context): String {
+            val prefs = context.getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE)
+            val existing = prefs.getString(SEC_TOKEN_KEY, null)
+            if (!existing.isNullOrBlank()) return existing
+            val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
+            val created = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            prefs.edit().putString(SEC_TOKEN_KEY, created).apply()
+            return created
+        }
+
+        private fun hasValidInternalToken(context: Context, intent: Intent): Boolean {
+            val provided = intent.getStringExtra(EXTRA_INTERNAL_TOKEN) ?: return false
+            val expected = context.getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE)
+                .getString(SEC_TOKEN_KEY, null) ?: return false
+            return MessageDigest.isEqual(
+                provided.toByteArray(Charsets.UTF_8),
+                expected.toByteArray(Charsets.UTF_8)
+            )
+        }
 
         fun refreshAll(context: Context) {
             val mgr = AppWidgetManager.getInstance(context)
@@ -128,10 +186,12 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
             views.setTextViewText(R.id.widget_subtitle, Jalali.formatFull(today, isRtl))
             views.setTextColor(R.id.widget_subtitle, subColor)
 
-            views.setTextViewText(
-                R.id.widget_count,
+            val countBadgeText = if (filter == "today" || filter == "today_overdue") {
                 "${Loc.digits(lang, doneToday)}/${Loc.digits(lang, todayTasks.size)}"
-            )
+            } else {
+                Loc.digits(lang, filteredCount)
+            }
+            views.setTextViewText(R.id.widget_count, countBadgeText)
             views.setTextColor(R.id.widget_count, accentColor)
             views.setTextColor(R.id.widget_refresh_btn, subColor)
             views.setTextColor(R.id.widget_add_btn, accentColor)
@@ -175,8 +235,10 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.widget_add_btn, newTaskPi)
 
             // Refresh button
+            val internalToken = getOrCreateInternalToken(context)
             val refreshIntent = Intent(context, RooznegarWidgetProvider::class.java).apply {
                 action = ACTION_REFRESH
+                putExtra(EXTRA_INTERNAL_TOKEN, internalToken)
             }
             val refreshPi = PendingIntent.getBroadcast(
                 context, widgetId * 10 + 3, refreshIntent,
@@ -193,7 +255,9 @@ class RooznegarWidgetProvider : AppWidgetProvider() {
             views.setEmptyView(R.id.widget_list, R.id.widget_empty)
 
             // Row click template (broadcast toggle / open)
-            val rowActionIntent = Intent(context, RooznegarWidgetProvider::class.java)
+            val rowActionIntent = Intent(context, RooznegarWidgetProvider::class.java).apply {
+                putExtra(EXTRA_INTERNAL_TOKEN, internalToken)
+            }
             val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val rowPi = PendingIntent.getBroadcast(
                 context, widgetId * 10 + 4, rowActionIntent,
