@@ -121,6 +121,10 @@ class RooznegarViewModel : ViewModel() {
 
     val lastSyncedStampState = mutableStateOf("")
     val lastCloudEtagState = mutableStateOf<String?>(null)
+    val lastCloudErrorState = mutableStateOf("")
+    val lastCloudRemoteUpdatedAtState = mutableStateOf("")
+    val lastCloudRemoteTaskCountState = mutableStateOf<Int?>(null)
+    val lastCloudMismatchState = mutableStateOf(false)
     val lastResumePullMsState = mutableLongStateOf(0L)
     var suppressNextLockOnStop: Boolean = false
     val syncMutex = Mutex()
@@ -175,6 +179,7 @@ class MainActivity : ComponentActivity() {
             vm.todayIsoState.value = today
             vm.selectedDateState.value = today
             vm.lastSyncedStampState.value = loaded.updatedAt
+            vm.lastCloudEtagState.value = loaded.getSetting("cloud_sync_etag", "").trim().takeIf { it.isNotEmpty() }
             vm.focusRemainingState.intValue = loaded.getIntSetting("pomodoro_focus_minutes", 25, 5, 120) * 60
             vm.initialized = true
         }
@@ -235,6 +240,10 @@ class MainActivity : ComponentActivity() {
 
             var lastSyncedStamp by vm.lastSyncedStampState
             var lastCloudEtag by vm.lastCloudEtagState
+            var lastCloudError by vm.lastCloudErrorState
+            var lastCloudRemoteUpdatedAt by vm.lastCloudRemoteUpdatedAtState
+            var lastCloudRemoteTaskCount by vm.lastCloudRemoteTaskCountState
+            var lastCloudMismatch by vm.lastCloudMismatchState
             var lastResumePullMs by vm.lastResumePullMsState
             val syncMutex = vm.syncMutex
             val persistMutex = vm.persistMutex
@@ -345,6 +354,10 @@ class MainActivity : ComponentActivity() {
                         val res = CloudSync.smartSync(cur, url, tok)
                         if (res.ok && res.direction == "pulled" && res.data != null) {
                             lastCloudEtag = res.etag
+                            lastCloudError = ""
+                            lastCloudMismatch = false
+                            lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                            lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                             if (latestData.updatedAt == cur.updatedAt) {
                                 stopTimerIfTaskGone(res.data)
                                 updateData(res.data, preserveUpdatedAt = true)
@@ -352,6 +365,10 @@ class MainActivity : ComponentActivity() {
                             }
                         } else if (res.ok && res.direction == "pushed" && res.data != null) {
                             lastCloudEtag = res.etag
+                            lastCloudError = ""
+                            lastCloudMismatch = false
+                            lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                            lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                             if (latestData.updatedAt == cur.updatedAt) {
                                 lastSyncedStamp = res.data.updatedAt
                                 data = res.data
@@ -361,9 +378,23 @@ class MainActivity : ComponentActivity() {
                         } else if (res.ok) {
                             lastCloudEtag = res.etag
                             lastSyncedStamp = cur.updatedAt
-                            toast(Loc.t(lang, "همه‌چیز به‌روز است ✓", "Already up to date ✓"))
+                            lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: ""
+                            lastCloudRemoteTaskCount = res.remoteTaskCount
+                            lastCloudMismatch = res.contentMismatch
+                            lastCloudError = if (res.contentMismatch) res.message else ""
+                            val stampedMeta = latestData.withSettings(
+                                mapOf(
+                                    "cloud_sync_etag" to (res.etag ?: ""),
+                                    "cloud_sync_last" to Storage.nowIso()
+                                )
+                            )
+                            data = stampedMeta
+                            saveSynced(stampedMeta)
+                            toast(res.message)
                         } else {
-                            toast(Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message)
+                            lastCloudMismatch = false
+                            lastCloudError = Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message
+                            toast(lastCloudError)
                         }
                     }
                 }
@@ -384,6 +415,10 @@ class MainActivity : ComponentActivity() {
                         val res = CloudSync.push(cur, syncUrlSetting, syncTokSetting, lastCloudEtag)
                         if (res.ok && res.data != null) {
                             lastCloudEtag = res.etag
+                            lastCloudError = ""
+                            lastCloudMismatch = false
+                            lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                            lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                             if (latestData.updatedAt == cur.updatedAt) {
                                 lastSyncedStamp = res.data.updatedAt
                                 data = res.data
@@ -394,17 +429,31 @@ class MainActivity : ComponentActivity() {
                             val merged = CloudSync.smartSync(latestData, syncUrlSetting, syncTokSetting)
                             if (merged.ok && latestData.updatedAt == cur.updatedAt) {
                                 lastCloudEtag = merged.etag
+                                lastCloudRemoteUpdatedAt = merged.remoteUpdatedAt ?: lastCloudRemoteUpdatedAt
+                                lastCloudRemoteTaskCount = merged.remoteTaskCount ?: lastCloudRemoteTaskCount
                                 if (merged.direction == "pulled" && merged.data != null) {
+                                    lastCloudError = ""
+                                    lastCloudMismatch = false
                                     stopTimerIfTaskGone(merged.data)
                                     updateData(merged.data, preserveUpdatedAt = true)
                                 } else if (merged.direction == "pushed" && merged.data != null) {
+                                    lastCloudError = ""
+                                    lastCloudMismatch = false
                                     lastSyncedStamp = merged.data.updatedAt
                                     data = merged.data
                                     saveSynced(merged.data)
                                 } else if (merged.direction == "unchanged") {
                                     lastSyncedStamp = cur.updatedAt
+                                    lastCloudMismatch = merged.contentMismatch
+                                    lastCloudError = if (merged.contentMismatch) merged.message else ""
                                 }
+                            } else if (!merged.ok) {
+                                lastCloudMismatch = false
+                                lastCloudError = Loc.t(lang, "خطای سینک خودکار: ", "Auto-sync error: ") + merged.message
                             }
+                        } else {
+                            lastCloudMismatch = false
+                            lastCloudError = Loc.t(lang, "خطای ارسال خودکار: ", "Auto-push error: ") + res.message
                         }
                     }
                 }
@@ -453,16 +502,31 @@ class MainActivity : ComponentActivity() {
                                         val res = CloudSync.smartSync(cur, syncUrlSetting, syncTokSetting)
                                         if (res.ok && res.direction == "pulled" && res.data != null && latestData.updatedAt == cur.updatedAt) {
                                             lastCloudEtag = res.etag
+                                            lastCloudError = ""
+                                            lastCloudMismatch = false
+                                            lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                                            lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                                             stopTimerIfTaskGone(res.data)
                                             updateData(res.data, preserveUpdatedAt = true)
                                         } else if (res.ok && res.direction == "pushed" && res.data != null && latestData.updatedAt == cur.updatedAt) {
                                             lastCloudEtag = res.etag
+                                            lastCloudError = ""
+                                            lastCloudMismatch = false
+                                            lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                                            lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                                             lastSyncedStamp = res.data.updatedAt
                                             data = res.data
                                             saveSynced(res.data)
                                         } else if (res.ok) {
                                             lastCloudEtag = res.etag
                                             lastSyncedStamp = cur.updatedAt
+                                            lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: ""
+                                            lastCloudRemoteTaskCount = res.remoteTaskCount
+                                            lastCloudMismatch = res.contentMismatch
+                                            lastCloudError = if (res.contentMismatch) res.message else ""
+                                        } else {
+                                            lastCloudMismatch = false
+                                            lastCloudError = Loc.t(lang, "خطای سینک خودکار: ", "Auto-sync error: ") + res.message
                                         }
                                     }
                                 }
@@ -484,16 +548,31 @@ class MainActivity : ComponentActivity() {
                             val res = CloudSync.smartSync(cur, syncUrlSetting, syncTokSetting)
                             if (res.ok && res.direction == "pulled" && res.data != null && latestData.updatedAt == cur.updatedAt) {
                                 lastCloudEtag = res.etag
+                                lastCloudError = ""
+                                lastCloudMismatch = false
+                                lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                                lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                                 stopTimerIfTaskGone(res.data)
                                 updateData(res.data, preserveUpdatedAt = true)
                             } else if (res.ok && res.direction == "pushed" && res.data != null && latestData.updatedAt == cur.updatedAt) {
                                 lastCloudEtag = res.etag
+                                lastCloudError = ""
+                                lastCloudMismatch = false
+                                lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                                lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                                 lastSyncedStamp = res.data.updatedAt
                                 data = res.data
                                 saveSynced(res.data)
                             } else if (res.ok) {
                                 lastCloudEtag = res.etag
                                 lastSyncedStamp = cur.updatedAt
+                                lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: ""
+                                lastCloudRemoteTaskCount = res.remoteTaskCount
+                                lastCloudMismatch = res.contentMismatch
+                                lastCloudError = if (res.contentMismatch) res.message else ""
+                            } else {
+                                lastCloudMismatch = false
+                                lastCloudError = Loc.t(lang, "خطای سینک خودکار: ", "Auto-sync error: ") + res.message
                             }
                         }
                     }
@@ -1094,9 +1173,13 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
+                                    lastCloudError = lastCloudError,
+                                    lastCloudMismatch = lastCloudMismatch,
+                                    lastCloudRemoteUpdatedAt = lastCloudRemoteUpdatedAt,
+                                    lastCloudRemoteTaskCount = lastCloudRemoteTaskCount,
                                     onCloudSyncAction = { mode, url, token ->
                                         val cleanUrl = CloudSync.normalizeBaseUrl(url)
-                                        val cleanTok = token.trim()
+                                        val cleanTok = CloudSync.cleanToken(token)
                                         if (cleanUrl.isBlank() || cleanTok.isBlank()) {
                                             val msg = if (url.isNotBlank() && cleanUrl.isBlank())
                                                 Loc.t(lang, "آدرس سرور نامعتبر است (فقط HTTPS مجاز است)", "Invalid server URL (HTTPS required)")
@@ -1104,7 +1187,19 @@ class MainActivity : ComponentActivity() {
                                             toast(msg)
                                         } else {
                                             val prevSyncedStamp = lastSyncedStamp
-                                            val savedCreds = latestData.withSettings(mapOf("cloud_sync_url" to cleanUrl, "cloud_sync_token" to cleanTok))
+                                            val prevNormUrl = CloudSync.normalizeBaseUrl(latestData.getSetting("cloud_sync_url", ""))
+                                            val urlChanged = !prevNormUrl.equals(cleanUrl, ignoreCase = true)
+                                            val credUpdates = mutableMapOf("cloud_sync_url" to cleanUrl, "cloud_sync_token" to cleanTok)
+                                            if (urlChanged) {
+                                                lastCloudEtag = null
+                                                lastCloudRemoteUpdatedAt = ""
+                                                lastCloudRemoteTaskCount = null
+                                                lastCloudError = ""
+                                                lastCloudMismatch = false
+                                                credUpdates["cloud_sync_etag"] = ""
+                                                credUpdates["cloud_sync_last"] = ""
+                                            }
+                                            val savedCreds = latestData.withSettings(credUpdates)
                                             updateData(savedCreds, preserveUpdatedAt = true)
                                             lastSyncedStamp = prevSyncedStamp
                                             scope.launch {
@@ -1117,6 +1212,10 @@ class MainActivity : ComponentActivity() {
                                                     }
                                                     if (res.ok && res.data != null) {
                                                         lastCloudEtag = res.etag
+                                                        lastCloudError = ""
+                                                        lastCloudMismatch = false
+                                                        lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: res.data.updatedAt
+                                                        lastCloudRemoteTaskCount = res.remoteTaskCount ?: res.data.tasks.size
                                                         if (mode == "pull" || latestData.updatedAt == cur.updatedAt) {
                                                             if (res.direction == "pulled") {
                                                                 stopTimerIfTaskGone(res.data)
@@ -1131,9 +1230,23 @@ class MainActivity : ComponentActivity() {
                                                     } else if (res.ok) {
                                                         lastCloudEtag = res.etag
                                                         lastSyncedStamp = cur.updatedAt
+                                                        lastCloudRemoteUpdatedAt = res.remoteUpdatedAt ?: ""
+                                                        lastCloudRemoteTaskCount = res.remoteTaskCount
+                                                        lastCloudMismatch = res.contentMismatch
+                                                        lastCloudError = if (res.contentMismatch) res.message else ""
+                                                        val stampedMeta = latestData.withSettings(
+                                                            mapOf(
+                                                                "cloud_sync_etag" to (res.etag ?: ""),
+                                                                "cloud_sync_last" to Storage.nowIso()
+                                                            )
+                                                        )
+                                                        data = stampedMeta
+                                                        saveSynced(stampedMeta)
                                                         toast(res.message)
                                                     } else {
-                                                        toast(Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message)
+                                                        lastCloudMismatch = false
+                                                        lastCloudError = Loc.t(lang, "خطای سینک: ", "Sync error: ") + res.message
+                                                        toast(lastCloudError)
                                                     }
                                                 }
                                             }

@@ -54,6 +54,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -64,11 +65,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import java.io.File
 import ir.rooznegar.planner.core.Jalali
@@ -652,6 +655,10 @@ fun SettingsScreen(
     onRunAutoBackupNow: () -> Unit,
     autoBackupFiles: List<File>,
     onRestoreAutoBackup: (File) -> Unit,
+    lastCloudError: String = "",
+    lastCloudMismatch: Boolean = false,
+    lastCloudRemoteUpdatedAt: String = "",
+    lastCloudRemoteTaskCount: Int? = null,
     onCloudSyncAction: (mode: String, url: String, token: String) -> Unit,
     onOpenExportDialog: () -> Unit,
     onImportJson: () -> Unit
@@ -934,34 +941,37 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textMuted
                 )
-                OutlinedTextField(
-                    value = cloudUrl,
-                    onValueChange = { cloudUrl = it },
-                    label = { Text(Loc.t(lang, "آدرس سرور", "Server URL")) },
-                    placeholder = { Text("https://rooznegar-mcp.yourname.workers.dev") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                )
-                OutlinedTextField(
-                    value = cloudTok,
-                    onValueChange = { cloudTok = it },
-                    label = { Text(Loc.t(lang, "رمز دسترسی (SYNC_TOKEN)", "Sync Token")) },
-                    visualTransformation = if (showCloudTok) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                    trailingIcon = {
-                        IconButton(onClick = { showCloudTok = !showCloudTok }) {
-                            Icon(
-                                if (showCloudTok) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (showCloudTok) Loc.t(lang, "مخفی کردن", "Hide") else Loc.t(lang, "نمایش", "Show"),
-                                tint = palette.textSecondary
-                            )
-                        }
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    OutlinedTextField(
+                        value = cloudUrl,
+                        onValueChange = { cloudUrl = it },
+                        label = { Text(Loc.t(lang, "آدرس سرور", "Server URL")) },
+                        placeholder = { Text("https://rooznegar-mcp.yourname.workers.dev") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    OutlinedTextField(
+                        value = cloudTok,
+                        onValueChange = { cloudTok = it },
+                        label = { Text(Loc.t(lang, "رمز دسترسی (SYNC_TOKEN)", "Sync Token")) },
+                        visualTransformation = if (showCloudTok) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        trailingIcon = {
+                            IconButton(onClick = { showCloudTok = !showCloudTok }) {
+                                Icon(
+                                    if (showCloudTok) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showCloudTok) Loc.t(lang, "مخفی کردن", "Hide") else Loc.t(lang, "نمایش", "Show"),
+                                    tint = palette.textSecondary
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -992,6 +1002,31 @@ fun SettingsScreen(
                     OutlinedButton(onClick = { onCloudSyncAction("pull", cloudUrl, cloudTok) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
                         Text(Loc.t(lang, "دریافت (Pull)", "Pull"), color = palette.text)
                     }
+                }
+                val lastCs = data.getSetting("cloud_sync_last", "")
+                val localTsLabel = if (data.updatedAt.isNotBlank()) data.updatedAt.take(19).replace("T", " ") + " UTC" else "—"
+                val lastCsLabel = if (lastCs.isNotBlank()) lastCs.take(19).replace("T", " ") + " UTC" else Loc.t(lang, "هنوز انجام نشده", "Never")
+                val serverPart = if (lastCloudRemoteUpdatedAt.isNotBlank() || lastCloudRemoteTaskCount != null) {
+                    val sTs = if (lastCloudRemoteUpdatedAt.isNotBlank()) lastCloudRemoteUpdatedAt.take(19).replace("T", " ") + " UTC" else "—"
+                    val sCnt = lastCloudRemoteTaskCount?.let { if (Loc.isRtl(lang)) Jalali.toPersianDigits(it) else it.toString() } ?: "?"
+                    Loc.t(lang, "\nسرور: $sCnt کار ($sTs)", "\nServer: $sCnt tasks ($sTs)")
+                } else ""
+                val localCnt = if (Loc.isRtl(lang)) Jalali.toPersianDigits(data.tasks.size) else data.tasks.size.toString()
+                Text(
+                    Loc.t(
+                        lang,
+                        "آخرین همگام‌سازی: $lastCsLabel\nلوکال: $localCnt کار ($localTsLabel)$serverPart",
+                        "Last sync: $lastCsLabel\nLocal: $localCnt tasks ($localTsLabel)$serverPart"
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textMuted
+                )
+                if (lastCloudError.isNotBlank()) {
+                    Text(
+                        lastCloudError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (lastCloudMismatch) palette.warning else palette.danger
+                    )
                 }
             }
         }
