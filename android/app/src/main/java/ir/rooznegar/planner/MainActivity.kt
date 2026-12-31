@@ -1434,6 +1434,11 @@ class MainActivity : ComponentActivity() {
                                         todayStarredCount++
                                         true
                                     } else false
+                                    val nextSubtasks = if (removeOld) {
+                                        orig.subtasks
+                                    } else {
+                                        orig.subtasks.map { s -> s.copy(id = newId("sub"), isDone = false) }
+                                    }
                                     orig.copy(
                                         id = newId("task"),
                                         date = tIso,
@@ -1442,16 +1447,21 @@ class MainActivity : ComponentActivity() {
                                         actualSeconds = if (removeOld) orig.actualSeconds else 0,
                                         isStarred = keepStar,
                                         recurrenceId = null,
+                                        carriedToDate = null,
+                                        carriedToTaskId = null,
+                                        subtasks = nextSubtasks,
                                         createdAt = nowTs,
                                         updatedAt = nowTs
                                     )
                                 }
                                 val selIds = selected.map { it.id }.toSet()
+                                val movedIds = moved.map { it.id }.toSet()
                                 val movedRecIds = selected.mapNotNull { it.recurrenceId }.toSet()
                                 if (removeOld && focusedTaskId != null && focusedTaskId in selIds) {
                                     flushFocusElapsed(stopTimer = true, clearTask = true)
                                 }
                                 val cur = latestData
+                                val prevLinks = selected.associate { it.id to (it.carriedToDate to it.carriedToTaskId) }
                                 val nextRules = if (removeOld && movedRecIds.isNotEmpty()) {
                                     cur.recurrenceRules.map { r ->
                                         if (r.id in movedRecIds) r.copy(excludedDates = (r.excludedDates + yIso).distinct()) else r
@@ -1471,7 +1481,39 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 updateData(cur.copy(tasks = base + moved, recurrenceRules = nextRules))
-                                toast(Loc.t(lang, "${Jalali.toPersianDigits(moved.size)} کار منتقل شد", "${moved.size} tasks moved"))
+                                val msg = if (removeOld) {
+                                    Loc.t(lang, "${Loc.digits(lang, moved.size)} کار به امروز منتقل شد", "${moved.size} task(s) moved to Today")
+                                } else {
+                                    Loc.t(lang, "${Loc.digits(lang, moved.size)} کار به امروز کپی شد", "${moved.size} task(s) copied to Today")
+                                }
+                                showDeltaUndo(msg) { latest ->
+                                    val withoutCreated = latest.tasks.filterNot { it.id in movedIds }
+                                    if (removeOld) {
+                                        val existingIds = withoutCreated.map { it.id }.toSet()
+                                        var restoredStarCount = withoutCreated.count { it.date == yIso && it.isStarred }
+                                        val restoredOrigs = selected.filter { it.id !in existingIds }.map { orig ->
+                                            val star = orig.isStarred && restoredStarCount < 3
+                                            if (star) restoredStarCount++
+                                            orig.copy(isStarred = star)
+                                        }
+                                        val revertedRules = if (movedRecIds.isNotEmpty()) {
+                                            latest.recurrenceRules.map { r ->
+                                                if (r.id in movedRecIds) r.copy(excludedDates = r.excludedDates.filterNot { it == yIso }) else r
+                                            }
+                                        } else latest.recurrenceRules
+                                        latest.copy(tasks = withoutCreated + restoredOrigs, recurrenceRules = revertedRules)
+                                    } else {
+                                        val revertedTasks = withoutCreated.map { t ->
+                                            val prev = prevLinks[t.id]
+                                            if (prev != null) t.copy(
+                                                carriedToDate = prev.first,
+                                                carriedToTaskId = prev.second,
+                                                updatedAt = Storage.nowIso()
+                                            ) else t
+                                        }
+                                        latest.copy(tasks = revertedTasks)
+                                    }
+                                }
                             },
                             onDismiss = { yesterdayReview = null }
                         )
